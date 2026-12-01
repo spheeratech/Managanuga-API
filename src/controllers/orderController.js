@@ -1,6 +1,9 @@
 
 const { logException } = require("../utils/exceptionLogger.js");
 const Order = require("../models/Order");
+const {
+  getLatestOrderTrackingStatus,
+} = require("../models/orderStatusTracking");
 
 const { sendOrderConfirmation } = require("../services/whatsappService");
 
@@ -236,9 +239,18 @@ const getOrderById = async (req, res) => {
       });
     }
 
+    const statusHistory = await Order.getOrderStatusHistory(order.order_id);
+    const currentStatus = getLatestOrderTrackingStatus(statusHistory);
+
     res.json({
       success: true,
-      data: order,
+      data: {
+        ...order,
+        status: currentStatus,
+        current_status: currentStatus,
+        status_history: statusHistory,
+        status_history_available: statusHistory.length > 0,
+      },
     });
   } catch (error) {
     void logException(error);
@@ -277,7 +289,12 @@ const getOrderItems = async (req, res) => {
 
 const updateOrder = async (req, res) => {
   try {
-    const order = await Order.updateOrder(req.params.id, req.body.status);
+    const order = await Order.updateOrder(
+  req.params.id,
+  req.body.status,
+  req.authenticatedUser.id,
+  "VENDOR"
+);
 
     res.json({
       success: true,
@@ -319,11 +336,20 @@ const deleteOrder = async (req, res) => {
    TRACK ORDER
 -------------------------------- */
 
+
 const trackOrder = async (req, res) => {
   try {
     const { id } = req.params;
+    const userId = req.authenticatedUser?.id;
 
-    const order = await Order.getOrderById(id);
+    if (!userId) {
+      return res.status(401).json({
+        success: false,
+        message: "Authentication required",
+      });
+    }
+
+    const order = await Order.getOrderByIdForUser(id, userId);
 
     if (!order) {
       return res.status(404).json({
@@ -332,31 +358,105 @@ const trackOrder = async (req, res) => {
       });
     }
 
-    if (!order.tracking_number) {
-      return res.status(400).json({
-        success: false,
-        message: "Tracking number not available",
+    const deliveryMethod = String(order.delivery_method || "")
+      .trim()
+      .toUpperCase()
+      .replace(/[\s-]+/g, "_");
+
+    const statusHistory = await Order.getOrderStatusHistory(order.order_id);
+    const currentStatus = getLatestOrderTrackingStatus(statusHistory);
+
+    const orderInfo = {
+      id: order.id,
+      order_id: order.order_id,
+      status: currentStatus,
+      current_status: currentStatus,
+      status_history_available: statusHistory.length > 0,
+      delivery_method: order.delivery_method || null,
+      tracking_number: order.tracking_number || null,
+      courier_name: order.courier_name || null,
+      created_at: order.created_at,
+    };
+
+    // --------------------------------
+    // MANAGANUGA / SHIPROCKET DELIVERY
+    // --------------------------------
+
+    if (["MANAGANUGA", "MANA_GANUGA"].includes(deliveryMethod)) {
+
+      // Admin assigned ManaGanuga, but AWB is not assigned yet.
+      if (!order.tracking_number) {
+        return res.json({
+          success: true,
+          tracking_method: "SHIPROCKET",
+          tracking_available: false,
+          message: "Shipment tracking will be available once the AWB is assigned",
+          order: orderInfo,
+          timeline: statusHistory,
+          status_history: statusHistory,
+          tracking: null,
+        });
+      }
+
+      const tracking = await shiprocketService.trackShipment(
+        order.tracking_number,
+        order.id
+      );
+
+      return res.json({
+        success: true,
+        tracking_method: "SHIPROCKET",
+        tracking_available: true,
+        order: orderInfo,
+        timeline: statusHistory,
+        status_history: statusHistory,
+        tracking,
       });
     }
 
-    // const tracking = await xpressbeesService.trackShipment(
-    //   order.tracking_number,
-    // );
-    const tracking = await shiprocketService.trackShipment(
-      order.tracking_number,
-    );
+    // --------------------------------
+    // VENDOR DELIVERY
+    // --------------------------------
 
-    res.json(tracking);
+    if (["SELF", "VENDOR", "VENDOR_DELIVERY"].includes(deliveryMethod)) {
+      return res.json({
+        success: true,
+        tracking_method: "VENDOR",
+        tracking_available: true,
+        order: orderInfo,
+        timeline: statusHistory,
+        status_history: statusHistory,
+        message: "Order status is managed by the vendor",
+      });
+    }
+
+    // --------------------------------
+    // NOT YET VERIFIED / NOT ASSIGNED
+    // --------------------------------
+
+    return res.json({
+      success: true,
+      tracking_method: "PENDING",
+      tracking_available: false,
+      message: "Order is awaiting verification and delivery assignment",
+      order: orderInfo,
+      timeline: statusHistory,
+      status_history: statusHistory,
+      tracking: null,
+    });
+
   } catch (err) {
     void logException(err);
     console.error("Tracking Error:", err.response?.data || err.message);
 
-    res.status(500).json({
+    return res.status(500).json({
       success: false,
-      message: err.response?.data || err.message,
+      message: "Unable to retrieve order tracking",
     });
   }
 };
+
+
 
 module.exports = {
   createOrder,

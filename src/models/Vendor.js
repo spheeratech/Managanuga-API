@@ -60,7 +60,9 @@ const getOrders = async (vendorId) => {
 
       COALESCE(o.payable_amount, 0) AS paid_amount,
 
-      o.status,
+      latest_status.new_status AS status,
+      latest_status.new_status AS current_status,
+      latest_status.new_status IS NOT NULL AS status_history_available,
       o.payment_status,
       o.tracking_number,
       o.courier_name,
@@ -72,6 +74,14 @@ const getOrders = async (vendorId) => {
       o.created_at
 
     FROM orders o
+
+    LEFT JOIN LATERAL (
+      SELECT ot.new_status
+      FROM public.order_tracking ot
+      WHERE ot.order_id = o.order_id
+      ORDER BY ot.created_at DESC, ot.id DESC
+      LIMIT 1
+    ) latest_status ON TRUE
 
     INNER JOIN user_login ul
       ON ul.user_id = o.user_id

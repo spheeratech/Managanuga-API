@@ -6,6 +6,10 @@ const {
   calculateCheckoutTotals,
 } = require("../services/membershipCheckoutService");
 const shiprocketService = require("../services/shiprocketService");
+const {
+  getLatestOrderTrackingStatusForOrder,
+  recordOrderStatusTransition,
+} = require("./orderStatusTracking");
 
 const {
   findActiveHubForPincode,
@@ -383,6 +387,10 @@ const createOrder = async (
       const existingOrder = existingOrderResult.rows[0];
 
       if (existingOrder) {
+        const trackedStatus = await getLatestOrderTrackingStatusForOrder(
+          client,
+          existingOrder.order_id,
+        );
         verifyOrderSnapshot(
           existingOrder,
           cartItems,
@@ -395,7 +403,12 @@ const createOrder = async (
           await client.query("COMMIT");
         }
 
-        return existingOrder;
+        return {
+          ...existingOrder,
+          status: trackedStatus,
+          current_status: trackedStatus,
+          status_history_available: trackedStatus != null,
+        };
       }
     }
 
@@ -530,6 +543,15 @@ const createOrder = async (
     );
 
     const order = orderResult.rows[0];
+
+    const initialTransition = await recordOrderStatusTransition(
+      client,
+      order,
+      "PLACED",
+      "ORDER",
+      userId,
+    );
+    order.status = initialTransition.currentStatus;
 
     /* -----------------------------------------------------
        CLEAR CART
@@ -819,6 +841,10 @@ const createBuyNowOrder = async (
       const existingOrder = existingOrderResult.rows[0];
 
       if (existingOrder) {
+        const trackedStatus = await getLatestOrderTrackingStatusForOrder(
+          client,
+          existingOrder.order_id,
+        );
         verifyOrderSnapshot(
           existingOrder,
           [buyNowItem],
@@ -831,7 +857,12 @@ const createBuyNowOrder = async (
           await client.query("COMMIT");
         }
 
-        return existingOrder;
+        return {
+          ...existingOrder,
+          status: trackedStatus,
+          current_status: trackedStatus,
+          status_history_available: trackedStatus != null,
+        };
       }
     }
 
@@ -947,6 +978,15 @@ const createBuyNowOrder = async (
 
     const order = orderResult.rows[0];
 
+    const initialTransition = await recordOrderStatusTransition(
+      client,
+      order,
+      "PLACED",
+      "ORDER",
+      userId,
+    );
+    order.status = initialTransition.currentStatus;
+
     if (ownsClient) {
       await client.query("COMMIT");
     }
@@ -978,12 +1018,28 @@ const getOrders = async () => {
   const result = await pool.query(
     `
     SELECT *
-    FROM orders
+    FROM (
+      SELECT
+        o.*,
+        latest_status.new_status AS current_status,
+        latest_status.new_status IS NOT NULL AS status_history_available
+      FROM public.orders o
+      LEFT JOIN LATERAL (
+        SELECT ot.new_status
+        FROM public.order_tracking ot
+        WHERE ot.order_id = o.order_id
+        ORDER BY ot.created_at DESC, ot.id DESC
+        LIMIT 1
+      ) latest_status ON TRUE
+    ) orders_with_status
     ORDER BY id DESC
     `
   );
 
-  return result.rows;
+  return result.rows.map((order) => ({
+    ...order,
+    status: order.current_status ?? null,
+  }));
 };
 
 /* =========================================================
@@ -1020,6 +1076,9 @@ const getOrderById = async (id) => {
   return result.rows[0];
 };
 
+
+
+
 /* =========================================================
    GET ORDERS BY PUBLIC USER ID
 
@@ -1039,7 +1098,9 @@ const getOrdersByUserId = async (userId) => {
       o.wallet_claim,
       o.delivery_charge,
       o.payable_amount,
-      o.status,
+      latest_status.new_status AS status,
+      latest_status.new_status AS current_status,
+      latest_status.new_status IS NOT NULL AS status_history_available,
       o.payment_status,
       o.warehouse_id,
       o.tracking_number,
@@ -1068,6 +1129,14 @@ const getOrdersByUserId = async (userId) => {
 
     FROM orders o
 
+    LEFT JOIN LATERAL (
+      SELECT ot.new_status
+      FROM public.order_tracking ot
+      WHERE ot.order_id = o.order_id
+      ORDER BY ot.created_at DESC, ot.id DESC
+      LIMIT 1
+    ) latest_status ON TRUE
+
     LEFT JOIN product_variants pv
       ON pv.id = o.item_id[1]
 
@@ -1081,6 +1150,40 @@ const getOrdersByUserId = async (userId) => {
   );
 
   return result.rows;
+};
+
+
+const getOrderByIdForUser = async (id, userId) => {
+  const result = await pool.query(
+    `
+    SELECT
+      o.*,
+      a.full_name,
+      a.phone,
+      a.address_line1,
+      a.address_line2,
+      a.city,
+      a.state,
+      a.country,
+      a.postal_code
+    FROM orders o
+    LEFT JOIN user_address a
+      ON a.id = o.address_id
+    WHERE (
+      (
+        $1::text ~ '^[0-9]+$'
+        AND o.id = $1::integer
+      )
+      OR o.order_id = $1::text
+    )
+      AND o.user_id = $2
+      AND o.is_active = 1
+    LIMIT 1
+    `,
+    [String(id), String(userId).trim()]
+  );
+
+  return result.rows[0];
 };
 
 /* =========================================================
@@ -1154,23 +1257,71 @@ const getOrderItems = async (orderId) => {
   return result.rows;
 };
 
+
 /* =========================================================
    UPDATE ORDER STATUS
+   Record every actual status transition.
 ========================================================= */
 
-const updateOrder = async (id, status) => {
-  const result = await pool.query(
-    `
-    UPDATE orders
-    SET status = $1
-    WHERE id = $2
-    RETURNING *
-    `,
-    [status, id]
-  );
+const updateOrder = async (
+  id,
+  status,
+  changedBy = null,
+  source = "VENDOR"
+) => {
+  const client = await pool.connect();
 
-  return result.rows[0];
+  try {
+    await client.query("BEGIN");
+
+    const newStatus = String(status || "").trim().toUpperCase();
+
+    if (!newStatus) {
+      throw new Error("Order status is required");
+    }
+
+    // Lock the order to prevent concurrent status updates.
+    const existingResult = await client.query(
+      `
+      SELECT *
+      FROM public.orders
+      WHERE id = $1::integer
+      FOR UPDATE
+      `,
+      [Number(id)]
+    );
+
+    const existingOrder = existingResult.rows[0];
+
+    if (!existingOrder) {
+      await client.query("ROLLBACK");
+      return null;
+    }
+
+    const actor = changedBy == null ? null : String(changedBy);
+    const eventSource = String(source || "VENDOR").trim().toUpperCase();
+
+    const transition = await recordOrderStatusTransition(
+      client,
+      existingOrder,
+      newStatus,
+      eventSource,
+      actor,
+    );
+
+    await client.query("COMMIT");
+
+    return transition.order;
+  } catch (error) {
+    await client.query("ROLLBACK");
+    void logException(error);
+    throw error;
+  } finally {
+    client.release();
+  }
 };
+
+
 
 /* =========================================================
    DELETE ORDER
@@ -1189,26 +1340,75 @@ const deleteOrder = async (id) => {
   return result.rows[0];
 };
 
+
 /* =========================================================
    SHIP ORDER
+   Record PROCESSING status transition.
 ========================================================= */
 
 const shipOrder = async (orderId, trackingNumber, courierName) => {
-  const result = await pool.query(
-    `
-    UPDATE orders
-    SET
-      tracking_number = $2,
-      courier_name = $3,
-      status = 'PROCESSING'
-    WHERE id = $1
-    RETURNING *
-    `,
-    [orderId, trackingNumber, courierName]
-  );
+  const client = await pool.connect();
 
-  return result.rows[0];
+  try {
+    await client.query("BEGIN");
+
+    const existingResult = await client.query(
+      `
+      SELECT id, order_id
+      FROM public.orders
+      WHERE id = $1::integer
+      FOR UPDATE
+      `,
+      [Number(orderId)]
+    );
+
+    const existingOrder = existingResult.rows[0];
+
+    if (!existingOrder) {
+      await client.query("ROLLBACK");
+      return null;
+    }
+
+    const transition = await recordOrderStatusTransition(
+      client,
+      existingOrder,
+      "PROCESSING",
+      "SYSTEM",
+    );
+
+    const result = await client.query(
+      `
+      UPDATE public.orders
+      SET
+        tracking_number = $2,
+        courier_name = $3
+      WHERE id = $1::integer
+      RETURNING *
+      `,
+      [Number(orderId), trackingNumber, courierName]
+    );
+
+    if (!result.rows[0]) {
+      throw new Error(`Could not update shipment details for order ${orderId}`);
+    }
+
+    await client.query("COMMIT");
+
+    return {
+      ...result.rows[0],
+      status: transition.currentStatus,
+      current_status: transition.currentStatus,
+      status_history_available: transition.currentStatus != null,
+    };
+  } catch (error) {
+    await client.query("ROLLBACK");
+    void logException(error);
+    throw error;
+  } finally {
+    client.release();
+  }
 };
+
 
 /* =========================================================
    TRACK ORDER
@@ -1249,6 +1449,25 @@ const trackOrder = async (req, res) => {
     });
   }
 };
+const getOrderStatusHistory = async (publicOrderId) => {
+  const result = await pool.query(
+    `
+    SELECT
+      id,
+      previous_status,
+      new_status,
+      source,
+      changed_by,
+      created_at
+    FROM public.order_tracking
+    WHERE order_id = $1
+    ORDER BY created_at ASC, id ASC
+    `,
+    [String(publicOrderId)]
+  );
+
+  return result.rows;
+};
 
 /* =========================================================
    EXPORTS
@@ -1257,12 +1476,15 @@ const trackOrder = async (req, res) => {
 module.exports = {
   createOrder,
   createBuyNowOrder,
+  generateMgoOrderId,
   getOrders,
   getOrderById,
+  getOrderByIdForUser,
   getOrdersByUserId,
   getOrderItems,
   updateOrder,
   deleteOrder,
   shipOrder,
   trackOrder,
+  getOrderStatusHistory,
 };

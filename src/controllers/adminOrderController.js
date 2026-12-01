@@ -30,6 +30,7 @@ const createAdminOrder = async (req, res) => {
       productId,
       quantity: quantity || 1,
       warehouse_id: warehouse_id || null,
+      changed_by: req.authenticatedUser?.id ?? null,
     });
 
     return res.status(201).json({
@@ -109,6 +110,7 @@ const getAdminOrderById = async (req, res) => {
 -------------------------------- */
 
 const updateAdminOrder = async (req, res) => {
+  console.log("ADMIN UPDATE CONTROLLER HIT", req.params.id, req.body);
   try {
     const { id } = req.params;
 
@@ -120,13 +122,14 @@ const updateAdminOrder = async (req, res) => {
       courier_name,
     } = req.body || {};
 
-    const order = await AdminOrder.updateAdminOrder(id, {
-      status,
-      payment_status,
-      warehouse_id,
-      tracking_number,
-      courier_name,
-    });
+const order = await AdminOrder.updateAdminOrder(id, {
+  status,
+  payment_status,
+  warehouse_id,
+  tracking_number,
+  courier_name,
+  changed_by: req.authenticatedUser?.id ?? null,
+});
 
     if (!order) {
       return res.status(404).json({
@@ -334,10 +337,11 @@ const verifyAdminOrder = async (req, res) => {
     // VERIFY / ACCEPT ORDER
     // --------------------------------
 
-    const order = await AdminOrder.verifyAdminOrder(id, {
-      status: status || "PROCESSING",
-      delivery_method,
-    });
+ const order = await AdminOrder.verifyAdminOrder(id, {
+  status: status || "PROCESSING",
+  delivery_method,
+  changed_by: req.authenticatedUser?.id ?? null,
+});
 
     if (!order) {
       return res.status(404).json({
@@ -1036,6 +1040,22 @@ const getShiprocketTracking = async (req, res) => {
       trackingError.includes("SHIPMENT HAS BEEN CANCELLED") ||
       trackingError.includes("SHIPMENT HAS BEEN CANCELED");
 
+    const shiprocketTrackingStatus = String(
+  shipment.current_status ||
+    trackingData.shipment_status ||
+    trackingData.track_status ||
+    "",
+)
+  .trim()
+  .toUpperCase();
+
+const isShiprocketDelivered =
+  !isShiprocketCancelled &&
+  (
+    ["COMPLETED", "DELIVERED"].includes(shiprocketOrderStatusText) ||
+    ["COMPLETED", "DELIVERED"].includes(shiprocketTrackingStatus)
+  );  
+
     // Update the ManaGanuga database order status.
     let updatedOrderStatus = order.status;
 
@@ -1061,6 +1081,30 @@ const getShiprocketTracking = async (req, res) => {
         );
       }
     }
+
+else if (isShiprocketDelivered) {
+  const updatedOrder = await AdminOrder.updateShiprocketDelivered(
+    order.id,
+  );
+
+  if (updatedOrder) {
+    updatedOrderStatus = updatedOrder.status;
+
+    console.log("SHIPROCKET DELIVERY SYNCED TO DATABASE:", {
+      orderId: updatedOrder.id,
+      status: updatedOrder.status,
+    });
+  } else {
+    console.warn(
+      "SHIPROCKET DELIVERY DETECTED, BUT DATABASE STATUS WAS NOT UPDATED:",
+      {
+        orderId: order.id,
+        existingStatus: order.status,
+      },
+    );
+  }
+}
+
     return res.status(200).json({
       success: true,
       message: "Live Shiprocket order status and tracking fetched successfully",
@@ -1090,7 +1134,9 @@ const getShiprocketTracking = async (req, res) => {
 
         cancellation_detected: isShiprocketCancelled,
 
-        order_status: updatedOrderStatus,
+delivery_detected: isShiprocketDelivered,
+
+order_status: updatedOrderStatus,
 
         shipment_status: trackingData.shipment_status || null,
         track_status: trackingData.track_status || null,

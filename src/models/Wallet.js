@@ -763,25 +763,29 @@ async getCustomerReferralOrderPaymentBreakdown(userId, orderId) {
 },
 
 async getCustomerTransactions(userId, benefitType = null) {
-  const query = `
-    SELECT
-      wt.id,
-      wt.user_id,
-      wt.wallet_id,
-      wt.transaction_type,
-      wt.description,
-      wt.benefit_amount,
-      wt.benefit_percentage,
-      wt.benefited_by,
-      wt.benefit_type,
-      wt.status,
-      wt.wallet_balance_after,
-      wt.created_at
-    FROM wallet_transactions wt
-    WHERE wt.user_id = $1
-      AND ($2::text IS NULL OR wt.benefit_type = $2)
-    ORDER BY wt.created_at DESC
-  `;
+ const query = `
+  SELECT
+    wt.id,
+    wt.user_id,
+    wt.wallet_id,
+    wt.transaction_type,
+    wt.description,
+    wt.benefit_amount,
+    wt.benefit_percentage,
+    wt.benefited_by,
+    wt.benefit_type,
+    wt.status,
+    wt.wallet_balance_after,
+    wt.created_at
+  FROM wallet_transactions wt
+  WHERE wt.user_id = $1
+    AND ($2::text IS NULL OR wt.benefit_type = $2)
+    AND (
+      wt.benefit_type NOT IN ('MEMBERSHIP_CLAIM', 'MEMBERSHIP_USAGE')
+      OR COALESCE(wt.benefit_amount, 0) > 0
+    )
+  ORDER BY wt.created_at DESC
+`;
 
   const result = await pool.query(query, [userId, benefitType]);
 

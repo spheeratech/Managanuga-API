@@ -798,9 +798,9 @@ const updateMembershipUsage = async ({
       throw new Error("Membership usage update failed");
     }
 
-    if (cleanLitresUsed > 0 || cleanWalletUsed > 0) {
-      // The shared ledger has no membership/order columns; retain both IDs in a stable marker.
-      await client.query(
+if (cleanWalletUsed > 0) {
+  // Record only actual membership wallet deductions.
+  await client.query(
         `
         INSERT INTO wallet_transactions
         (

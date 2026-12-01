@@ -1,6 +1,8 @@
 
 const { logException } = require("../utils/exceptionLogger.js");
 const pool = require("../../db");
+const { generateMgoOrderId } = require("./Order");
+const { recordOrderStatusTransition } = require("./orderStatusTracking");
 
 /* --------------------------------
    CREATE ADMIN ORDER
@@ -11,6 +13,7 @@ const createAdminOrder = async ({
   productId,
   quantity = 1,
   warehouse_id = null,
+  changed_by = null,
 }) => {
   const client = await pool.connect();
 
@@ -88,7 +91,9 @@ const createAdminOrder = async ({
     // --------------------------------
 
     if (Number(product.stock) < orderQuantity) {
-      throw new Error(`Insufficient stock. Available stock: ${product.stock}`);
+      throw new Error(
+        `Insufficient stock. Available stock: ${product.stock}`,
+      );
     }
 
     // --------------------------------
@@ -98,14 +103,22 @@ const createAdminOrder = async ({
     const totalAmount = Number(product.price) * orderQuantity;
 
     // --------------------------------
+    // GENERATE MGO ORDER ID
+    // Must execute inside the transaction.
+    // --------------------------------
+
+    const mgoOrderId = await generateMgoOrderId(client);
+
+    // --------------------------------
     // CREATE ORDER
     // --------------------------------
 
     const orderResult = await client.query(
       `
-      INSERT INTO orders
+      INSERT INTO public.orders
       (
         user_id,
+        order_id,
         actual_amount,
         membership_discount,
         wallet_claim,
@@ -115,9 +128,6 @@ const createAdminOrder = async ({
         unit_price,
         payable_amount,
         warehouse_id,
-        item_id,
-        quantity,
-        unit_price,
         status,
         payment_status,
         is_active
@@ -125,16 +135,17 @@ const createAdminOrder = async ({
       VALUES
       (
         $1::varchar,
-        $2::numeric,
+        $2::varchar,
+        $3::numeric,
         0,
         0,
         0,
-        ARRAY[$4::integer],
-        ARRAY[$5::integer],
-        ARRAY[$6::numeric],
-        $2::numeric,
-        $3::integer,
-        'PENDING',
+        $4::integer[],
+        $5::integer[],
+        $6::numeric[],
+        $3::numeric,
+        $7::integer,
+        'PLACED',
         'PENDING',
         1
       )
@@ -142,18 +153,30 @@ const createAdminOrder = async ({
       `,
       [
         String(user_id),
+        mgoOrderId,
         totalAmount,
-        warehouse_id === null ? null : Number(warehouse_id),
-        Number(product.id),
-        orderQuantity,
-        Number(product.price),
         [Number(product.id)],
         [orderQuantity],
         [Number(product.price)],
+        warehouse_id === null ? null : Number(warehouse_id),
       ],
     );
 
     const order = orderResult.rows[0];
+
+    // --------------------------------
+    // CREATE INITIAL TRACKING
+    // Use the public MGO order ID.
+    // --------------------------------
+
+    const initialTransition = await recordOrderStatusTransition(
+      client,
+      order,
+      "PLACED",
+      "ADMIN",
+      changed_by,
+    );
+    order.status = initialTransition.currentStatus;
 
     // --------------------------------
     // DEDUCT STOCK
@@ -170,8 +193,11 @@ const createAdminOrder = async ({
       `,
       [orderQuantity, Number(product.id)],
     );
+
     if (!stockUpdate.rows[0]) {
-      throw new Error("Product stock changed; admin order was not created");
+      throw new Error(
+        "Product stock changed; admin order was not created",
+      );
     }
 
     // --------------------------------
@@ -214,7 +240,9 @@ const createAdminOrder = async ({
     };
   } catch (error) {
     void logException(error);
+
     await client.query("ROLLBACK");
+
     throw error;
   } finally {
     client.release();
@@ -233,13 +261,13 @@ const getAdminOrders = async () => {
       o.user_id,
       o.address_id,
 
-      -- Amount breakdown
       o.actual_amount,
       o.actual_amount AS total_amount,
       COALESCE(o.membership_discount, 0) AS membership_discount,
       COALESCE(o.wallet_claim, 0) AS wallet_claim,
       COALESCE(o.coupon_discount, 0) AS coupon_discount,
       COALESCE(o.delivery_charge, 0) AS delivery_charge,
+
       COALESCE(
         o.payable_amount,
         o.actual_amount
@@ -252,12 +280,13 @@ const getAdminOrders = async () => {
       o.quantity,
       o.unit_price,
 
-      -- Product names and item totals
       COALESCE(items.items, '[]'::json) AS items,
 
       o.warehouse_id,
       o.hubcode,
-      o.status,
+      latest_status.new_status AS status,
+      latest_status.new_status AS current_status,
+      latest_status.new_status IS NOT NULL AS status_history_available,
       o.payment_status,
       o.tracking_number,
       o.courier_name,
@@ -302,6 +331,14 @@ const getAdminOrders = async () => {
       ua.country AS customer_country
 
     FROM public.orders o
+
+    LEFT JOIN LATERAL (
+      SELECT ot.new_status
+      FROM public.order_tracking ot
+      WHERE ot.order_id = o.order_id
+      ORDER BY ot.created_at DESC, ot.id DESC
+      LIMIT 1
+    ) latest_status ON TRUE
 
     LEFT JOIN public.user_login ul
       ON CAST(o.user_id AS VARCHAR) = CAST(ul.user_id AS VARCHAR)
@@ -348,7 +385,6 @@ const getAdminOrderById = async (id) => {
     SELECT
       o.*,
 
-      -- CUSTOMER NAME
       COALESCE(
         NULLIF(TRIM(ua.full_name), ''),
         NULLIF(
@@ -359,7 +395,6 @@ const getAdminOrderById = async (id) => {
         CONCAT('Customer #', o.user_id)
       ) AS customer_name,
 
-      -- CUSTOMER CONTACT
       COALESCE(
         NULLIF(TRIM(ua.phone), ''),
         NULLIF(TRIM(ul.mobile_no), '')
@@ -367,7 +402,6 @@ const getAdminOrderById = async (id) => {
 
       ui.email AS customer_email,
 
-      -- DELIVERY ADDRESS LINKED TO THIS ORDER
       COALESCE(
         NULLIF(
           TRIM(CONCAT_WS(
@@ -414,6 +448,14 @@ const getAdminOrderById = async (id) => {
       ON ua.id = o.address_id
      AND CAST(ua.user_id AS VARCHAR) = CAST(o.user_id AS VARCHAR)
 
+    LEFT JOIN LATERAL (
+    SELECT ot.new_status
+    FROM public.order_tracking ot
+    WHERE ot.order_id = o.order_id
+    ORDER BY ot.created_at DESC, ot.id DESC
+    LIMIT 1
+    ) latest_status ON TRUE
+
     WHERE o.id = $1::integer
     `,
     [Number(id)],
@@ -425,7 +467,6 @@ const getAdminOrderById = async (id) => {
 
   const order = orderResult.rows[0];
 
-  // GET ORDER ITEMS
   const itemsResult = await pool.query(
     `
     SELECT
@@ -437,14 +478,15 @@ const getAdminOrderById = async (id) => {
       (oi.quantity * oi.unit_price) AS subtotal
 
     FROM public.orders o
+
     CROSS JOIN LATERAL
       unnest(o.item_id, o.quantity, o.unit_price)
       WITH ORDINALITY AS oi(item_id, quantity, unit_price, item_position)
+
     JOIN public.lkp_products p
       ON p.id = oi.item_id
 
     WHERE o.id = $1::integer
-
 
     ORDER BY oi.item_position
     `,
@@ -453,88 +495,12 @@ const getAdminOrderById = async (id) => {
 
   return {
     ...order,
+    status: order.current_status ?? null,
+    current_status: order.current_status ?? null,
+    status_history_available: order.current_status != null,
     items: itemsResult.rows,
   };
 };
-
-// const getAdminOrderById = async (id) => {
-//   const orderResult = await pool.query(
-//     `
-//     SELECT
-//       o.*,
-
-//       COALESCE(
-//         NULLIF(
-//           TRIM(
-//             CONCAT(
-//               COALESCE(ui.first_name, ''),
-//               ' ',
-//               COALESCE(ui.last_name, '')
-//             )
-//           ),
-//           ''
-//         ),
-//         ul.username
-//       ) AS customer_name,
-
-//       ul.mobile_no AS customer_phone,
-//       ui.email AS customer_email,
-//       ui.address,
-//       ui.city,
-//       ui.state,
-//       ui.pincode
-
-//     FROM orders o
-
-//     LEFT JOIN user_login ul
-//       ON o.user_id = ul.user_id
-
-//     LEFT JOIN user_info ui
-//       ON o.user_id = ui.user_id
-
-//     WHERE o.id = $1::integer
-//     `,
-//     [Number(id)],
-//   );
-
-//   if (orderResult.rowCount === 0) {
-//     return null;
-//   }
-
-//   const order = orderResult.rows[0];
-
-//   // --------------------------------
-//   // GET ORDER ITEMS
-//   // --------------------------------
-
-//   const itemsResult = await pool.query(
-//     `
-//     SELECT
-//       item.item_index AS id,
-//       item.item_id AS product_id,
-//       p.name AS product_name,
-//       item.quantity,
-//       item.unit_price,
-//       (item.quantity * item.unit_price) AS subtotal
-
-//     FROM orders o
-//     CROSS JOIN LATERAL unnest(o.item_id, o.quantity, o.unit_price)
-//       WITH ORDINALITY AS item(item_id, quantity, unit_price, item_index)
-//     JOIN public.lkp_products p
-//       ON p.id = item.item_id
-
-//     WHERE o.id = $1::integer
-
-//     ORDER BY item.item_index
-//     `,
-//     [Number(id)],
-//   );
-
-//   return {
-//     ...order,
-//     items: itemsResult.rows,
-//   };
-// };
 
 /* --------------------------------
    UPDATE ADMIN ORDER
@@ -542,38 +508,85 @@ const getAdminOrderById = async (id) => {
 
 const updateAdminOrder = async (
   id,
-  { status, payment_status, warehouse_id, tracking_number, courier_name },
+  {
+    status,
+    payment_status,
+    warehouse_id,
+    tracking_number,
+    courier_name,
+    changed_by,
+  },
 ) => {
-  const result = await pool.query(
-    `
-    UPDATE orders
-    SET
-      status = COALESCE($1, status),
-      payment_status = COALESCE($2, payment_status),
-      warehouse_id = COALESCE($3, warehouse_id),
-      tracking_number = COALESCE($4, tracking_number),
-      courier_name = COALESCE($5, courier_name)
+  const client = await pool.connect();
 
-    WHERE id = $6::integer
+  try {
+    await client.query("BEGIN");
 
-    RETURNING *
-    `,
-    [
+    const existingResult = await client.query(
+      `
+      SELECT id, order_id
+      FROM public.orders
+      WHERE id = $1::integer
+      FOR UPDATE
+      `,
+      [Number(id)],
+    );
+
+    const existingOrder = existingResult.rows[0];
+
+    if (!existingOrder) {
+      await client.query("ROLLBACK");
+      return null;
+    }
+
+    const statusTransition = await recordOrderStatusTransition(
+      client,
+      existingOrder,
       status ?? null,
-      payment_status ?? null,
+      "ADMIN",
+      changed_by,
+    );
 
-      warehouse_id === undefined || warehouse_id === null
-        ? null
-        : Number(warehouse_id),
+    const result = await client.query(
+      `
+      UPDATE public.orders
+      SET
+        payment_status = COALESCE($1, payment_status),
+        warehouse_id = COALESCE($2, warehouse_id),
+        tracking_number = COALESCE($3, tracking_number),
+        courier_name = COALESCE($4, courier_name)
+      WHERE id = $5::integer
+      RETURNING *
+      `,
+      [
+        payment_status ?? null,
+        warehouse_id == null ? null : Number(warehouse_id),
+        tracking_number ?? null,
+        courier_name ?? null,
+        Number(id),
+      ],
+    );
 
-      tracking_number ?? null,
-      courier_name ?? null,
+    const updatedOrder = result.rows[0];
 
-      Number(id),
-    ],
-  );
+    if (!updatedOrder) {
+      throw new Error(`Could not update order ${id}`);
+    }
 
-  return result.rows[0] || null;
+    await client.query("COMMIT");
+
+    return {
+      ...updatedOrder,
+      status: statusTransition.currentStatus,
+      current_status: statusTransition.currentStatus,
+      status_history_available: statusTransition.currentStatus != null,
+    };
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
 };
 
 /* --------------------------------
@@ -582,6 +595,7 @@ const updateAdminOrder = async (
 
 const deleteAdminOrder = async (id) => {
   void id;
+
   throw new Error(
     "Admin order deletion is unavailable because orders do not record whether inventory was deducted",
   );
@@ -601,98 +615,250 @@ const deleteAllAdminOrders = async () => {
    VERIFY / ACCEPT ADMIN ORDER
 -------------------------------- */
 
-// const verifyAdminOrder = async (
-//   id,
-//   { status = "PROCESSING", delivery_method },
-// ) => {
-//   const result = await pool.query(
-//     `
-//     UPDATE orders
-//     SET
-//       status = $1,
-//        admin_verified = TRUE,
-//        admin_accepted = TRUE,
-//       delivery_method = $2
-//     WHERE id = $3::integer
-//     RETURNING *
-//     `,
-//     [status, delivery_method, Number(id)],
-//   );
-
-//   return result.rows[0] || null;
-// };
-
 const verifyAdminOrder = async (
   id,
-  { status = "PROCESSING", delivery_method },
+  { status = "PROCESSING", delivery_method, changed_by = null },
 ) => {
-  const result = await pool.query(
-    `
-    UPDATE public.orders
-    SET
-      status = $1,
-      admin_verified = TRUE,
-      admin_accepted = TRUE,
-      delivery_method = $2
-    WHERE id = $3::integer
-      AND COALESCE(admin_verified, FALSE) = FALSE
-      AND tracking_number IS NULL
-    RETURNING *
-    `,
-    [status, delivery_method, Number(id)],
-  );
+  const client = await pool.connect();
 
-  return result.rows[0] || null;
+  try {
+    await client.query("BEGIN");
+
+    const existingResult = await client.query(
+      `
+      SELECT id, order_id, admin_verified, tracking_number
+      FROM public.orders
+      WHERE id = $1::integer
+      FOR UPDATE
+      `,
+      [Number(id)],
+    );
+
+    const existingOrder = existingResult.rows[0];
+
+    if (!existingOrder) {
+      await client.query("ROLLBACK");
+      return null;
+    }
+
+    if (
+      existingOrder.admin_verified === true ||
+      existingOrder.tracking_number != null
+    ) {
+      await client.query("ROLLBACK");
+      return null;
+    }
+
+    const transition = await recordOrderStatusTransition(
+      client,
+      existingOrder,
+      status,
+      "ADMIN",
+      changed_by,
+    );
+
+    const result = await client.query(
+      `
+      UPDATE public.orders
+      SET
+        admin_verified = TRUE,
+        admin_accepted = TRUE,
+        delivery_method = $1
+      WHERE id = $2::integer
+        AND COALESCE(admin_verified, FALSE) = FALSE
+        AND tracking_number IS NULL
+      RETURNING *
+      `,
+      [delivery_method, Number(id)],
+    );
+
+    const updatedOrder = result.rows[0];
+
+    if (!updatedOrder) {
+      await client.query("ROLLBACK");
+      return null;
+    }
+
+    await client.query("COMMIT");
+
+    return {
+      ...updatedOrder,
+      status: transition.currentStatus,
+      current_status: transition.currentStatus,
+      status_history_available: transition.currentStatus != null,
+    };
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
 };
 
 /* --------------------------------
    UPDATE SHIPMENT DETAILS
 -------------------------------- */
 
-const updateShipmentDetails = async (id, { tracking_number, courier_name }) => {
+const updateShipmentDetails = async (
+  id,
+  { tracking_number, courier_name },
+) => {
   const result = await pool.query(
     `
-    UPDATE orders
-    SET
-      tracking_number = $1,
-      courier_name = $2
-    WHERE id = $3
-    RETURNING *
+    WITH updated_order AS (
+      UPDATE public.orders
+      SET
+        tracking_number = $1,
+        courier_name = $2
+      WHERE id = $3
+      RETURNING *
+    )
+    SELECT
+      updated_order.*,
+      latest_status.new_status AS current_status,
+      latest_status.new_status IS NOT NULL AS status_history_available
+    FROM updated_order
+    LEFT JOIN LATERAL (
+      SELECT ot.new_status
+      FROM public.order_tracking ot
+      WHERE ot.order_id = updated_order.order_id
+      ORDER BY ot.created_at DESC, ot.id DESC
+      LIMIT 1
+    ) latest_status ON TRUE
     `,
     [tracking_number ?? null, courier_name ?? null, Number(id)],
   );
 
-  return result.rows[0];
+  const updatedOrder = result.rows[0];
+  if (!updatedOrder) {
+    return undefined;
+  }
+
+  return {
+    ...updatedOrder,
+    status: updatedOrder.current_status ?? null,
+  };
 };
+
 /* --------------------------------
    SYNC SHIPROCKET CANCELLATION
 -------------------------------- */
 
 const updateShiprocketCancellation = async (id) => {
-  const result = await pool.query(
-    `
-    UPDATE public.orders
-    SET status = 'CANCELLED'
-    WHERE id = $1::integer
-      AND UPPER(
-        REPLACE(
-          REPLACE(TRIM(COALESCE(delivery_method, '')), ' ', '_'),
-          '-',
-          '_'
-        )
-      ) IN ('MANAGANUGA', 'MANA_GANUGA')
-      AND UPPER(TRIM(COALESCE(status, ''))) NOT IN (
-        'DELIVERED',
-        'RETURNED',
-        'REFUNDED'
-      )
-    RETURNING id, status, delivery_method
-    `,
-    [Number(id)],
-  );
+  const client = await pool.connect();
 
-  return result.rows[0] || null;
+  try {
+    await client.query("BEGIN");
+
+    const existingResult = await client.query(
+      `
+      SELECT *
+      FROM public.orders
+      WHERE id = $1::integer
+        AND UPPER(
+          REPLACE(
+            REPLACE(TRIM(COALESCE(delivery_method, '')), ' ', '_'),
+            '-',
+            '_'
+          )
+        ) IN ('MANAGANUGA', 'MANA_GANUGA')
+      FOR UPDATE
+      `,
+      [Number(id)],
+    );
+
+    const existingOrder = existingResult.rows[0];
+
+    if (!existingOrder) {
+      await client.query("ROLLBACK");
+      return null;
+    }
+
+    const transition = await recordOrderStatusTransition(
+      client,
+      existingOrder,
+      "CANCELLED",
+      "SHIPROCKET",
+      null,
+      (currentStatus) =>
+        !["DELIVERED", "RETURNED", "REFUNDED", "CANCELLED"].includes(
+          currentStatus,
+        ),
+    );
+
+    await client.query("COMMIT");
+    return transition.order;
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
 };
+
+/* --------------------------------
+   SYNC SHIPROCKET DELIVERY
+-------------------------------- */
+
+const updateShiprocketDelivered = async (orderId) => {
+  const client = await pool.connect();
+
+  try {
+    await client.query("BEGIN");
+
+    const orderResult = await client.query(
+      `
+      SELECT *
+      FROM public.orders
+      WHERE id = $1
+      FOR UPDATE
+      `,
+      [Number(orderId)],
+    );
+
+    if (!orderResult.rows.length) {
+      await client.query("ROLLBACK");
+      return null;
+    }
+
+    const order = orderResult.rows[0];
+
+    const deliveryMethod = String(order.delivery_method || "")
+      .trim()
+      .toUpperCase()
+      .replace(/[\s-]+/g, "_");
+
+    if (!["MANAGANUGA", "MANA_GANUGA"].includes(deliveryMethod)) {
+      await client.query("ROLLBACK");
+      return null;
+    }
+
+    const transition = await recordOrderStatusTransition(
+      client,
+      order,
+      "DELIVERED",
+      "SHIPROCKET",
+      null,
+      (currentStatus) =>
+        ![
+          "CANCELLED",
+          "CANCELED",
+          "RETURNED",
+          "REFUNDED",
+          "DELIVERED",
+        ].includes(currentStatus),
+    );
+
+    await client.query("COMMIT");
+    return transition.order;
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+};
+
 /* --------------------------------
    EXPORTS
 -------------------------------- */
@@ -707,4 +873,5 @@ module.exports = {
   verifyAdminOrder,
   updateShipmentDetails,
   updateShiprocketCancellation,
+  updateShiprocketDelivered,
 };

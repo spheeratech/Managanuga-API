@@ -48,6 +48,60 @@ const getDeliveryRule = async (totalLitres) => {
   return deliveryRule;
 };
 
+const getPreviousOrderLitres = async (userId, cutoff) => {
+  const result = await pool.query(
+    `
+    SELECT
+      COALESCE(
+        SUM(
+          item_data.quantity *
+          CASE
+            WHEN COALESCE(p.weight, 0) > 10
+              THEN COALESCE(p.weight, 0) / 1000
+            ELSE COALESCE(p.weight, 0)
+          END
+        ),
+        0
+      ) AS previous_order_litres
+
+    FROM orders o
+
+    LEFT JOIN LATERAL (
+      SELECT ot.new_status
+      FROM public.order_tracking ot
+      WHERE ot.order_id = o.order_id
+      ORDER BY ot.created_at DESC, ot.id DESC
+      LIMIT 1
+    ) latest_status ON TRUE
+
+    CROSS JOIN LATERAL unnest(
+      o.item_id,
+      o.quantity,
+      o.unit_price
+    ) AS item_data(
+      item_id,
+      quantity,
+      unit_price
+    )
+
+    INNER JOIN lkp_products p
+      ON p.id = item_data.item_id
+
+    WHERE o.user_id = $1
+      AND o.payment_status = 'PAID'
+      AND latest_status.new_status IN (
+        'PLACED',
+        'PROCESSING',
+        'PACKED',
+        'DELIVERED'
+      )
+      AND o.created_at >= $2
+    `,
+    [userId, cutoff],
+  );
+
+  return Number(result.rows[0]?.previous_order_litres || 0);
+};
 
 const calculateMembershipBenefits = async (
   userId,
@@ -112,60 +166,10 @@ const calculateMembershipBenefits = async (
   // PAYMENT SCREEN USAGE
   // ============================================================
 
-  const previousOrdersResult = await pool.query(
-    `
-    SELECT
-      COALESCE(
-        SUM(
-          item_data.quantity *
-          CASE
-            WHEN COALESCE(p.weight, 0) > 10
-              THEN COALESCE(p.weight, 0) / 1000
-            ELSE COALESCE(p.weight, 0)
-          END
-        ),
-        0
-      ) AS previous_order_litres
-
-    FROM orders o
-
-    CROSS JOIN LATERAL unnest(
-      o.item_id,
-      o.quantity,
-      o.unit_price
-    ) AS item_data(
-      item_id,
-      quantity,
-      unit_price
-    )
-
-    INNER JOIN lkp_products p
-      ON p.id = item_data.item_id
-
-    WHERE o.user_id = $1
-      AND o.payment_status = 'PAID'
-
-      AND o.status IN (
-        'PLACED',
-        'PROCESSING',
-        'PACKED',
-        'DELIVERED'
-      )
-
-      AND o.created_at >= $2
-    `,
-    [
-      userId,
-      membership.last_reset_date || membership.start_date,
-    ]
+  const previousOrderLitres = await getPreviousOrderLitres(
+    userId,
+    membership.last_reset_date || membership.start_date,
   );
-
-  const previousOrderLitres =
-    Number(
-      previousOrdersResult.rows[0]
-        ?.previous_order_litres || 0
-    );
-
 
   const paymentUsageLitres =
     Math.max(
@@ -450,5 +454,6 @@ const calculateCheckoutTotals = async (
 module.exports = {
   calculateMembershipBenefits,
   calculateCheckoutTotals,
+  getPreviousOrderLitres,
   getUnitLitres,
 };
