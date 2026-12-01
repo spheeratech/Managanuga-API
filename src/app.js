@@ -33,6 +33,7 @@ const locationRoutes = require("./routes/locationRoutes");
 const combinedAPIRoutes = require("./routes/combinedAPIRoutes");
 const appUpdateRoutes = require("./routes/appUpdateRoutes");
 const packageRoutes = require("./routes/packageRoutes");
+const installationRoutes = require("./routes/installationRoutes");
 const app = express();
 
 app.use(requestLogger);
@@ -79,6 +80,7 @@ app.use("/api/hubs", hubRoutes);
 app.use("/api/admin/users", adminUserRoutes);
 app.use("/api/admin/orders", adminOrderRoutes);
 app.use("/api/packages", packageRoutes);
+app.use("/api/installations", installationRoutes);
 
 //Common APIs
 app.use("/api/subscriptions", subscriptionRoutes);
