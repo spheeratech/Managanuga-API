@@ -1,4 +1,3 @@
-
 const { logException } = require("../utils/exceptionLogger.js");
 const pool = require("../../db");
 const Membership = require("./Membership");
@@ -11,19 +10,15 @@ const {
   recordOrderStatusTransition,
 } = require("./orderStatusTracking");
 
-const {
-  findActiveHubForPincode,
-} = require("../services/hubService");
+const { findActiveHubForPincode } = require("../services/hubService");
 
 /* =========================================================
    HELPERS
 ========================================================= */
 
-const getProductId = (item) =>
-  Number(item.product_id ?? item.item_id);
+const getProductId = (item) => Number(item.product_id ?? item.item_id);
 
-const getVariantId = (item) =>
-  Number(item.variant_id ?? item.variantId ?? 0);
+const getVariantId = (item) => Number(item.variant_id ?? item.variantId ?? 0);
 
 const validateVariantItems = (items) => {
   for (const item of items) {
@@ -36,7 +31,7 @@ const validateVariantItems = (items) => {
       Number(item.quantity) <= 0
     ) {
       throw new Error(
-        "Invalid product or variant details. Please select a valid product variant."
+        "Invalid product or variant details. Please select a valid product variant.",
       );
     }
   }
@@ -51,7 +46,7 @@ const verifyOrderSnapshot = (
   cartItems,
   checkoutTotals,
   membershipId = null,
-  checkoutSnapshot = null
+  checkoutSnapshot = null,
 ) => {
   const arraysMatch = (left, right) =>
     Array.isArray(left) &&
@@ -61,43 +56,35 @@ const verifyOrderSnapshot = (
   // New orders always store product_variants.id.
   const itemIds = cartItems.map(getVariantId);
 
-  const quantities = cartItems.map((item) =>
-    Number(item.quantity)
-  );
+  const quantities = cartItems.map((item) => Number(item.quantity));
 
-  const unitPrices = cartItems.map((item) =>
-    Number(item.price)
-  );
+  const unitPrices = cartItems.map((item) => Number(item.price));
 
   const expectedActualAmount = Number(
-    checkoutSnapshot?.actualAmount ?? checkoutTotals.actualAmount
+    checkoutSnapshot?.actualAmount ?? checkoutTotals.actualAmount,
   );
 
   const expectedPayableAmount = Number(
-    checkoutSnapshot?.payableAmount ?? checkoutTotals.payableAmount
+    checkoutSnapshot?.payableAmount ?? checkoutTotals.payableAmount,
   );
 
-  const expectedMembershipId =
-    checkoutSnapshot?.membershipId ?? membershipId;
+  const expectedMembershipId = checkoutSnapshot?.membershipId ?? membershipId;
 
   const expectedCouponDiscount = Number(
-    checkoutSnapshot?.couponDiscount ??
-      checkoutTotals.couponDiscount ??
-      0
+    checkoutSnapshot?.couponDiscount ?? checkoutTotals.couponDiscount ?? 0,
   );
 
   if (
     Number(order.actual_amount) !== expectedActualAmount ||
     Number(order.payable_amount) !== expectedPayableAmount ||
-    Number(order.membership_id || 0) !==
-      Number(expectedMembershipId || 0) ||
+    Number(order.membership_id || 0) !== Number(expectedMembershipId || 0) ||
     Number(order.coupon_discount || 0) !== expectedCouponDiscount ||
     !arraysMatch(order.item_id, itemIds) ||
     !arraysMatch(order.quantity, quantities) ||
     !arraysMatch(order.unit_price, unitPrices)
   ) {
     throw new Error(
-      "Existing order does not match the captured payment snapshot"
+      "Existing order does not match the captured payment snapshot",
     );
   }
 };
@@ -113,7 +100,7 @@ const generateMgoOrderId = async (client = pool) => {
       CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Kolkata',
       'YYMMDD'
     ) AS date_part
-    `
+    `,
   );
 
   const datePart = dateResult.rows[0].date_part;
@@ -122,7 +109,7 @@ const generateMgoOrderId = async (client = pool) => {
     `
     SELECT pg_advisory_xact_lock(hashtext($1))
     `,
-    [`MGO${datePart}`]
+    [`MGO${datePart}`],
   );
 
   const result = await client.query(
@@ -135,7 +122,7 @@ const generateMgoOrderId = async (client = pool) => {
     FROM orders
     WHERE order_id LIKE $1
     `,
-    [`MGO${datePart}%`]
+    [`MGO${datePart}%`],
   );
 
   const nextNumber = Number(result.rows[0].next_number);
@@ -159,7 +146,7 @@ const createOrder = async (
   quantity = 1,
   checkoutSnapshot = null,
   suppliedClient = null,
-  paymentStatus = "PENDING"
+  paymentStatus = "PENDING",
 ) => {
   let client = suppliedClient;
   const ownsClient = !suppliedClient;
@@ -185,13 +172,11 @@ const createOrder = async (
         AND is_active = 1
       LIMIT 1
       `,
-      [address_id, userId]
+      [address_id, userId],
     );
 
     if (!addressResult.rows[0]) {
-      throw new Error(
-        "Active delivery address does not belong to this user"
-      );
+      throw new Error("Active delivery address does not belong to this user");
     }
 
     /* -----------------------------------------------------
@@ -232,7 +217,7 @@ const createOrder = async (
             AND pv.is_active = 1
           ORDER BY c.id DESC
           `,
-          [userId]
+          [userId],
         );
 
     const cartItems = cartResult.rows;
@@ -255,51 +240,44 @@ const createOrder = async (
 
     const checkoutTotals =
       checkoutSnapshot?.checkoutTotals ||
-      await calculateCheckoutTotals(
+      (await calculateCheckoutTotals(
         userId,
         cartItems,
-        checkoutSnapshot?.membershipId
-      );
+        checkoutSnapshot?.membershipId,
+      ));
 
     const membershipId =
       checkoutTotals.membershipBenefits?.membership?.id ?? null;
 
     if (
       checkoutSnapshot?.membershipId !== undefined &&
-      Number(checkoutSnapshot.membershipId || 0) !==
-        Number(membershipId || 0)
+      Number(checkoutSnapshot.membershipId || 0) !== Number(membershipId || 0)
     ) {
       throw new Error(
-        "Selected membership does not match the checkout snapshot"
+        "Selected membership does not match the checkout snapshot",
       );
     }
 
     const actualAmount = Number(
-      checkoutSnapshot?.actualAmount ?? checkoutTotals.actualAmount
+      checkoutSnapshot?.actualAmount ?? checkoutTotals.actualAmount,
     );
 
-    const membershipDiscount = Number(
-      checkoutTotals.membershipDiscount || 0
-    );
+    const membershipDiscount = Number(checkoutTotals.membershipDiscount || 0);
 
     const walletClaim = Number(checkoutTotals.walletClaim || 0);
 
     const deliveryCharge = Number(checkoutTotals.deliveryCharge || 0);
 
     const payableAmount = Number(
-      checkoutSnapshot?.payableAmount ?? checkoutTotals.payableAmount
+      checkoutSnapshot?.payableAmount ?? checkoutTotals.payableAmount,
     );
 
     const couponDiscount = Number(
-      checkoutSnapshot?.couponDiscount ??
-        checkoutTotals.couponDiscount ??
-        0
+      checkoutSnapshot?.couponDiscount ?? checkoutTotals.couponDiscount ?? 0,
     );
 
     const referralBonus = Number(
-      checkoutSnapshot?.referralBonus ??
-        checkoutTotals.referralBonus ??
-        0
+      checkoutSnapshot?.referralBonus ?? checkoutTotals.referralBonus ?? 0,
     );
 
     /* -----------------------------------------------------
@@ -310,13 +288,9 @@ const createOrder = async (
 
     const itemIds = cartItems.map(getVariantId);
 
-    const quantities = cartItems.map((item) =>
-      Number(item.quantity)
-    );
+    const quantities = cartItems.map((item) => Number(item.quantity));
 
-    const unitPrices = cartItems.map((item) =>
-      Number(item.price)
-    );
+    const unitPrices = cartItems.map((item) => Number(item.price));
 
     /* -----------------------------------------------------
        START TRANSACTION IF THIS FUNCTION OWNS IT
@@ -345,7 +319,7 @@ const createOrder = async (
         ORDER BY id DESC
         FOR UPDATE
         `,
-        [userId]
+        [userId],
       );
 
       if (
@@ -355,12 +329,10 @@ const createOrder = async (
             Number(item.cart_id) !== Number(cartItems[index].cart_id) ||
             Number(item.item_id) !== getProductId(cartItems[index]) ||
             Number(item.variant_id) !== getVariantId(cartItems[index]) ||
-            Number(item.quantity) !== Number(cartItems[index].quantity)
+            Number(item.quantity) !== Number(cartItems[index].quantity),
         )
       ) {
-        throw new Error(
-          "Cart changed during checkout; order was not created"
-        );
+        throw new Error("Cart changed during checkout; order was not created");
       }
     }
 
@@ -381,7 +353,7 @@ const createOrder = async (
         LIMIT 1
         FOR UPDATE
         `,
-        [gatewayOrderId, userId]
+        [gatewayOrderId, userId],
       );
 
       const existingOrder = existingOrderResult.rows[0];
@@ -396,7 +368,7 @@ const createOrder = async (
           cartItems,
           checkoutTotals,
           membershipId,
-          checkoutSnapshot
+          checkoutSnapshot,
         );
 
         if (ownsClient) {
@@ -435,14 +407,14 @@ const createOrder = async (
         AND pv.is_active = 1
       FOR SHARE OF pv, p
       `,
-      [variantIds]
+      [variantIds],
     );
 
     const variantsById = new Map(
       variantResult.rows.map((variant) => [
         Number(variant.variant_id),
         variant,
-      ])
+      ]),
     );
 
     for (const item of cartItems) {
@@ -458,20 +430,16 @@ const createOrder = async (
         Number(item.quantity) > Number(variant.stock)
       ) {
         throw new Error(
-          "Product variant is unavailable or stock is insufficient"
+          "Product variant is unavailable or stock is insufficient",
         );
       }
 
       if (
         !checkoutSnapshot &&
-        (
-          Number(variant.price) !== Number(item.price) ||
-          Number(variant.weight || 0) !== Number(item.weight || 0)
-        )
+        (Number(variant.price) !== Number(item.price) ||
+          Number(variant.weight || 0) !== Number(item.weight || 0))
       ) {
-        throw new Error(
-          "Product variant changed; order was not created"
-        );
+        throw new Error("Product variant changed; order was not created");
       }
     }
 
@@ -483,7 +451,7 @@ const createOrder = async (
 
     const hub = await findActiveHubForPincode(
       addressResult.rows[0].postal_code,
-      client
+      client,
     );
 
     /* -----------------------------------------------------
@@ -539,7 +507,7 @@ const createOrder = async (
         address_id,
         hub.id,
         paymentStatus,
-      ]
+      ],
     );
 
     const order = orderResult.rows[0];
@@ -570,7 +538,7 @@ const createOrder = async (
             WHERE user_id = $1
               AND id = ANY($2::int[])
             `,
-            [userId, snapshotCartIds]
+            [userId, snapshotCartIds],
           );
         }
       } else {
@@ -579,7 +547,7 @@ const createOrder = async (
           DELETE FROM cart_items
           WHERE user_id = $1
           `,
-          [userId]
+          [userId],
         );
       }
     }
@@ -618,7 +586,7 @@ const createBuyNowOrder = async (
   quantity = 1,
   checkoutSnapshot = null,
   suppliedClient = null,
-  paymentStatus = "PENDING"
+  paymentStatus = "PENDING",
 ) => {
   let client = suppliedClient;
   const ownsClient = !suppliedClient;
@@ -644,13 +612,11 @@ const createBuyNowOrder = async (
         AND is_active = 1
       LIMIT 1
       `,
-      [address_id, userId]
+      [address_id, userId],
     );
 
     if (!addressResult.rows[0]) {
-      throw new Error(
-        "Active delivery address does not belong to this user"
-      );
+      throw new Error("Active delivery address does not belong to this user");
     }
 
     /* -----------------------------------------------------
@@ -667,12 +633,12 @@ const createBuyNowOrder = async (
       checkoutSnapshot?.variantId ??
         snapshotItem?.variant_id ??
         snapshotItem?.variantId ??
-        0
+        0,
     );
 
     if (!Number.isInteger(variantId) || variantId <= 0) {
       throw new Error(
-        "Buy Now variant ID is missing from the checkout snapshot"
+        "Buy Now variant ID is missing from the checkout snapshot",
       );
     }
 
@@ -698,7 +664,7 @@ const createBuyNowOrder = async (
         AND pv.is_active = 1
       LIMIT 1
       `,
-      [productId, variantId]
+      [productId, variantId],
     );
 
     if (productResult.rowCount === 0) {
@@ -710,14 +676,12 @@ const createBuyNowOrder = async (
 
     if (
       snapshotItem &&
-      (
-        getProductId(snapshotItem) !== Number(product.product_id) ||
+      (getProductId(snapshotItem) !== Number(product.product_id) ||
         getVariantId(snapshotItem) !== Number(product.variant_id) ||
-        Number(snapshotItem.quantity) !== orderQuantity
-      )
+        Number(snapshotItem.quantity) !== orderQuantity)
     ) {
       throw new Error(
-        "Buy Now product, variant or quantity does not match the captured checkout snapshot"
+        "Buy Now product, variant or quantity does not match the captured checkout snapshot",
       );
     }
 
@@ -726,9 +690,7 @@ const createBuyNowOrder = async (
       orderQuantity <= 0 ||
       orderQuantity > Number(product.stock)
     ) {
-      throw new Error(
-        "Invalid product quantity or insufficient variant stock"
-      );
+      throw new Error("Invalid product quantity or insufficient variant stock");
     }
 
     const buyNowItem = {
@@ -752,51 +714,44 @@ const createBuyNowOrder = async (
 
     const checkoutTotals =
       checkoutSnapshot?.checkoutTotals ||
-      await calculateCheckoutTotals(
+      (await calculateCheckoutTotals(
         userId,
         [buyNowItem],
-        checkoutSnapshot?.membershipId
-      );
+        checkoutSnapshot?.membershipId,
+      ));
 
     const membershipId =
       checkoutTotals.membershipBenefits?.membership?.id ?? null;
 
     if (
       checkoutSnapshot?.membershipId !== undefined &&
-      Number(checkoutSnapshot.membershipId || 0) !==
-        Number(membershipId || 0)
+      Number(checkoutSnapshot.membershipId || 0) !== Number(membershipId || 0)
     ) {
       throw new Error(
-        "Selected membership does not match the checkout snapshot"
+        "Selected membership does not match the checkout snapshot",
       );
     }
 
     const actualAmount = Number(
-      checkoutSnapshot?.actualAmount ?? checkoutTotals.actualAmount
+      checkoutSnapshot?.actualAmount ?? checkoutTotals.actualAmount,
     );
 
-    const membershipDiscount = Number(
-      checkoutTotals.membershipDiscount || 0
-    );
+    const membershipDiscount = Number(checkoutTotals.membershipDiscount || 0);
 
     const walletClaim = Number(checkoutTotals.walletClaim || 0);
 
     const deliveryCharge = Number(checkoutTotals.deliveryCharge || 0);
 
     const payableAmount = Number(
-      checkoutSnapshot?.payableAmount ?? checkoutTotals.payableAmount
+      checkoutSnapshot?.payableAmount ?? checkoutTotals.payableAmount,
     );
 
     const couponDiscount = Number(
-      checkoutSnapshot?.couponDiscount ??
-        checkoutTotals.couponDiscount ??
-        0
+      checkoutSnapshot?.couponDiscount ?? checkoutTotals.couponDiscount ?? 0,
     );
 
     const referralBonus = Number(
-      checkoutSnapshot?.referralBonus ??
-        checkoutTotals.referralBonus ??
-        0
+      checkoutSnapshot?.referralBonus ?? checkoutTotals.referralBonus ?? 0,
     );
 
     /* -----------------------------------------------------
@@ -835,7 +790,7 @@ const createBuyNowOrder = async (
         LIMIT 1
         FOR UPDATE
         `,
-        [gatewayOrderId, userId]
+        [gatewayOrderId, userId],
       );
 
       const existingOrder = existingOrderResult.rows[0];
@@ -850,7 +805,7 @@ const createBuyNowOrder = async (
           [buyNowItem],
           checkoutTotals,
           membershipId,
-          checkoutSnapshot
+          checkoutSnapshot,
         );
 
         if (ownsClient) {
@@ -886,17 +841,14 @@ const createBuyNowOrder = async (
         AND p.is_active = 1
       FOR UPDATE OF pv
       `,
-      [variantId, productId]
+      [variantId, productId],
     );
 
     const lockedVariant = lockedVariantResult.rows[0];
 
-    if (
-      !lockedVariant ||
-      orderQuantity > Number(lockedVariant.stock)
-    ) {
+    if (!lockedVariant || orderQuantity > Number(lockedVariant.stock)) {
       throw new Error(
-        "Product variant is unavailable or stock is insufficient"
+        "Product variant is unavailable or stock is insufficient",
       );
     }
 
@@ -904,9 +856,7 @@ const createBuyNowOrder = async (
       !checkoutSnapshot &&
       Number(lockedVariant.price) !== Number(product.price)
     ) {
-      throw new Error(
-        "Product variant price changed; order was not created"
-      );
+      throw new Error("Product variant price changed; order was not created");
     }
 
     /* -----------------------------------------------------
@@ -917,7 +867,7 @@ const createBuyNowOrder = async (
 
     const hub = await findActiveHubForPincode(
       addressResult.rows[0].postal_code,
-      client
+      client,
     );
 
     /* -----------------------------------------------------
@@ -973,7 +923,7 @@ const createBuyNowOrder = async (
         address_id,
         hub.id,
         paymentStatus,
-      ]
+      ],
     );
 
     const order = orderResult.rows[0];
@@ -1033,7 +983,7 @@ const getOrders = async () => {
       ) latest_status ON TRUE
     ) orders_with_status
     ORDER BY id DESC
-    `
+    `,
   );
 
   return result.rows.map((order) => ({
@@ -1070,7 +1020,7 @@ const getOrderById = async (id) => {
       OR o.order_id = $1::text
     LIMIT 1
     `,
-    [String(id)]
+    [String(id)],
   );
 
   return result.rows[0];
@@ -1146,7 +1096,7 @@ const getOrdersByUserId = async (userId) => {
     WHERE o.user_id = $1
     ORDER BY o.id DESC
     `,
-    [String(userId).trim()]
+    [String(userId).trim()],
   );
 
   return result.rows;
@@ -1251,7 +1201,7 @@ const getOrderItems = async (orderId) => {
 
     ORDER BY x.item_index
     `,
-    [String(orderId)]
+    [String(orderId)],
   );
 
   return result.rows;
@@ -1334,7 +1284,7 @@ const deleteOrder = async (id) => {
     WHERE id = $1
     RETURNING *
     `,
-    [id]
+    [id],
   );
 
   return result.rows[0];
@@ -1435,7 +1385,8 @@ const trackOrder = async (req, res) => {
     }
 
     const tracking = await shiprocketService.trackShipment(
-      order.tracking_number
+      order.tracking_number,
+      order.id,
     );
 
     return res.json(tracking);

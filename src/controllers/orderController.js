@@ -1,12 +1,11 @@
-
 const { logException } = require("../utils/exceptionLogger.js");
 const Order = require("../models/Order");
 const {
   getLatestOrderTrackingStatus,
 } = require("../models/orderStatusTracking");
-
+const Notification = require("../models/Notification");
 const { sendOrderConfirmation } = require("../services/whatsappService");
-
+const AdminOrder = require("../models/AdminOrder");
 // const xpressbeesService = require("../services/xpressbeesService");
 const shiprocketService = require("../services/shiprocketService");
 
@@ -45,6 +44,25 @@ const createOrder = async (req, res) => {
         success: false,
         message: "Cart is empty",
       });
+    }
+
+    // --------------------------------
+    // NOTIFY SUPER_ADMIN ABOUT NEW ORDER
+    // --------------------------------
+
+    try {
+      const notificationResult = await Notification.notifySuperAdmins({
+        title: "New Order Received",
+        message: `A new order ${order.order_id} has been placed.`,
+        type: "ORDER_PLACED",
+        referenceId: order.id,
+      });
+
+      console.log("SUPER_ADMIN ORDER NOTIFICATION RESULT:", notificationResult);
+    } catch (notificationError) {
+      void logException(notificationError);
+
+      console.error("Order notification failed:", notificationError.message);
     }
 
     // --------------------------------
@@ -336,6 +354,45 @@ const deleteOrder = async (req, res) => {
    TRACK ORDER
 -------------------------------- */
 
+// const trackOrder = async (req, res) => {
+//   try {
+//     const { id } = req.params;
+
+//     const order = await Order.getOrderById(id);
+
+//     if (!order) {
+//       return res.status(404).json({
+//         success: false,
+//         message: "Order not found",
+//       });
+//     }
+
+//     if (!order.tracking_number) {
+//       return res.status(400).json({
+//         success: false,
+//         message: "Tracking number not available",
+//       });
+//     }
+//     const tracking = await shiprocketService.trackShipment(
+//       order.tracking_number,
+//       order.id,
+//     );
+
+//     res.json(tracking);
+//   } catch (err) {
+//     void logException(err);
+//     console.error("Tracking Error:", err.response?.data || err.message);
+
+//     res.status(500).json({
+//       success: false,
+//       message: err.response?.data || err.message,
+//     });
+//   }
+// };
+/* --------------------------------
+   TRACK ORDER
+-------------------------------- */
+
 
 const trackOrder = async (req, res) => {
   try {
@@ -447,6 +504,7 @@ const trackOrder = async (req, res) => {
 
   } catch (err) {
     void logException(err);
+
     console.error("Tracking Error:", err.response?.data || err.message);
 
     return res.status(500).json({

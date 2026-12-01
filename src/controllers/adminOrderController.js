@@ -1,9 +1,34 @@
-
 const { logException } = require("../utils/exceptionLogger.js");
 const pool = require("../../db");
 const AdminOrder = require("../models/AdminOrder");
 // const xpressbeesService = require("../services/xpressbeesService");
 const shiprocketService = require("../services/shiprocketService");
+const isShiprocketEnabled =
+  String(process.env.SHIPROCKET_ENABLED).toLowerCase() === "true";
+// Limit concurrent Shiprocket acceptance operations
+// to protect the existing PostgreSQL connection pool.
+let shiprocketAcceptanceInProgress = false;
+const logShiprocketAcceptance = async ({
+  orderId,
+  operation = "ORDER_ACCEPTANCE",
+  awb = null,
+  stage,
+  success = false,
+  message = null,
+  details = null,
+}) => {
+  await shiprocketService.saveShiprocketLog({
+    order_id: orderId ? String(orderId) : null,
+    operation,
+    awb_code: awb ? String(awb) : null,
+    response_payload: {
+      stage,
+      ...(details || {}),
+    },
+    is_success: success,
+    error_message: message,
+  });
+};
 // const Warehouse = require("../models/Warehouse");
 const { sendSMS } = require("../services/smsService");
 const Notification = require("../models/Notification");
@@ -53,9 +78,37 @@ const createAdminOrder = async (req, res) => {
    GET ALL ADMIN ORDERS
 -------------------------------- */
 
+// const getAdminOrders = async (req, res) => {
+//   try {
+//     const orders = await AdminOrder.getAdminOrders();
+
+//     return res.status(200).json({
+//       success: true,
+//       count: orders.length,
+//       data: orders,
+//     });
+//   } catch (error) {
+//     void logException(error);
+//     console.error("GET ADMIN ORDERS ERROR:", error);
+
+//     return res.status(500).json({
+//       success: false,
+//       message: error.message,
+//     });
+//   }
+// };
 const getAdminOrders = async (req, res) => {
   try {
-    const orders = await AdminOrder.getAdminOrders();
+    const loggedInUserId = String(req.authenticatedUser?.id || "").trim();
+
+    if (!loggedInUserId) {
+      return res.status(401).json({
+        success: false,
+        message: "Authentication required",
+      });
+    }
+
+    const orders = await AdminOrder.getAdminOrders(loggedInUserId);
 
     return res.status(200).json({
       success: true,
@@ -72,7 +125,6 @@ const getAdminOrders = async (req, res) => {
     });
   }
 };
-
 /* --------------------------------
    GET ADMIN ORDER BY ID
 -------------------------------- */
@@ -269,28 +321,188 @@ async function findActiveHubForPincode(pincode) {
 /* --------------------------------
    VERIFY / ACCEPT ADMIN ORDER
 -------------------------------- */
-
 const verifyAdminOrder = async (req, res) => {
+  let lockClient = null;
+  let lockAcquired = false;
+  let lockOrderId = null;
+  let acceptanceSlotAcquired = false;
+  let requiresShiprocket = false;
+  let acceptanceStage = "INITIAL_VALIDATION";
+  let acceptanceAwb = null;
   try {
+    // const verifyAdminOrder = async (req, res) => {
+    //   try {
     const { id } = req.params;
 
-    // Prevent req.body undefined error
-    const { status, delivery_method } = req.body || {};
-    console.log("========== VERIFY ADMIN ORDER API HIT ==========");
-    console.log("ORDER ID:", req.params.id);
-    console.log("DELIVERY METHOD:", delivery_method);
+    // const { status } = req.body || {};
 
-    // --------------------------------
-    // VALIDATE DELIVERY METHOD
-    // --------------------------------
+    const requestedMethod = String(req.body?.delivery_method || "")
+      .trim()
+      .toUpperCase()
+      .replace(/[\s-]+/g, "_");
 
-    if (!delivery_method) {
+    let delivery_method;
+
+    if (["MANAGANUGA", "MANA_GANUGA"].includes(requestedMethod)) {
+      delivery_method = "MANAGANUGA";
+    } else if (
+      ["SELF", "VENDOR", "VENDOR_DELIVERY"].includes(requestedMethod)
+    ) {
+      delivery_method = "SELF";
+    } else {
       return res.status(400).json({
         success: false,
-        message: "Delivery method is required",
+        message: "Invalid delivery method. Select MANAGANUGA or SELF.",
       });
     }
 
+    // Get authenticated user from the existing authentication middleware.
+    const loggedInUserId = String(req.authenticatedUser?.id || "").trim();
+
+    if (!loggedInUserId) {
+      return res.status(401).json({
+        success: false,
+        message: "Authentication required",
+      });
+    }
+
+    // Get actual role and assigned hub from the database.
+    const actorResult = await pool.query(
+      `
+  SELECT
+    ul.user_id,
+    ul.role,
+    ui.hubid
+  FROM public.user_login ul
+  LEFT JOIN public.user_info ui
+    ON ui.user_id = ul.user_id
+  WHERE ul.user_id = $1::varchar
+    AND ul.is_active = 1
+  `,
+      [loggedInUserId],
+    );
+
+    const actor = actorResult.rows[0];
+    const actorRole = Number(actor?.role);
+
+    if (!actor || ![1, 2, 3].includes(actorRole)) {
+      return res.status(403).json({
+        success: false,
+        message: "You are not authorized to accept orders.",
+      });
+    }
+
+    // Vendors can only use SELF delivery.
+    if (actorRole === 3 && delivery_method !== "SELF") {
+      return res.status(403).json({
+        success: false,
+        message: "Vendors can only accept orders using SELF delivery.",
+      });
+    }
+
+    // Super Admin and Admin can only use MANAGANUGA delivery.
+    if ([1, 2].includes(actorRole) && delivery_method !== "MANAGANUGA") {
+      return res.status(403).json({
+        success: false,
+        message:
+          "Super Admin and Admin can only accept orders using MANAGANUGA delivery.",
+      });
+    }
+
+    // Never accept a MANAGANUGA order without Shiprocket.
+    if (delivery_method === "MANAGANUGA" && !isShiprocketEnabled) {
+      return res.status(503).json({
+        success: false,
+        message: "Shiprocket integration is temporarily disabled.",
+      });
+    }
+
+    requiresShiprocket = delivery_method === "MANAGANUGA";
+
+    console.log("========== VERIFY ADMIN ORDER API HIT ==========");
+    console.log("ORDER ID:", id);
+    console.log("DELIVERY METHOD:", delivery_method);
+    console.log("ACCEPTED BY:", loggedInUserId);
+
+    const logAcceptanceFailure = async (stage, message, details = null) => {
+      if (!requiresShiprocket) return;
+
+      await logShiprocketAcceptance({
+        orderId: id,
+        stage,
+        success: false,
+        message,
+        details,
+      });
+    };
+
+    {
+      lockOrderId = Number(id);
+      acceptanceStage = "ACCEPTANCE_LOCK";
+
+      if (
+        !Number.isInteger(lockOrderId) ||
+        lockOrderId <= 0 ||
+        lockOrderId > 2147483647
+      ) {
+        await logAcceptanceFailure("ACCEPTANCE_LOCK", "Invalid order ID");
+        return res.status(400).json({
+          success: false,
+          message: "Valid order ID is required.",
+        });
+      }
+      if (shiprocketAcceptanceInProgress) {
+        await logAcceptanceFailure(
+          "ACCEPTANCE_LOCK",
+          "Another order acceptance is in progress",
+        );
+
+        return res.status(409).json({
+          success: false,
+          message:
+            "Another order acceptance is in progress. Please try again shortly.",
+        });
+      }
+
+      shiprocketAcceptanceInProgress = true;
+      acceptanceSlotAcquired = true;
+      lockClient = await pool.connect();
+
+      let lockResult;
+
+      try {
+        lockResult = await lockClient.query(
+          `
+    SELECT pg_try_advisory_lock(
+      $1::integer,
+      $2::integer
+    ) AS acquired
+    `,
+          [5001, lockOrderId],
+        );
+      } catch (lockError) {
+        lockClient.release(lockError);
+        lockClient = null;
+        throw lockError;
+      }
+
+      lockAcquired = lockResult.rows[0]?.acquired === true;
+
+      if (!lockAcquired) {
+        await logAcceptanceFailure(
+          "ACCEPTANCE_LOCK",
+          "Order acceptance is already in progress",
+        );
+
+        return res.status(409).json({
+          success: false,
+          message: "Order acceptance is already in progress.",
+        });
+      }
+
+      console.log("ORDER ACCEPTANCE LOCK ACQUIRED:", lockOrderId);
+    }
+    acceptanceStage = "ORDER_LOOKUP";
     // --------------------------------
     // GET EXISTING ORDER
     // --------------------------------
@@ -298,9 +510,273 @@ const verifyAdminOrder = async (req, res) => {
     const existingOrder = await AdminOrder.getAdminOrderById(id);
 
     if (!existingOrder) {
+      await logAcceptanceFailure("ORDER_LOOKUP", "Order not found");
       return res.status(404).json({
         success: false,
         message: "Order not found",
+      });
+    }
+    // --------------------------------
+    // VALIDATE ORDER ACCESS
+    // --------------------------------
+
+    acceptanceStage = "ORDER_ACCESS_VALIDATION";
+
+    const existingMethod = String(existingOrder.delivery_method || "")
+      .trim()
+      .toUpperCase()
+      .replace(/[\s-]+/g, "_");
+
+    const orderHub = String(existingOrder.hubcode || "")
+      .trim()
+      .toUpperCase();
+
+    const actorHub = String(actor.hubid || "")
+      .trim()
+      .toUpperCase();
+
+    const isExistingShiprocketOrder = ["MANAGANUGA", "MANA_GANUGA"].includes(
+      existingMethod,
+    );
+
+    const isExistingVendorOrder = [
+      "SELF",
+      "VENDOR",
+      "VENDOR_DELIVERY",
+    ].includes(existingMethod);
+
+    // --------------------------------------------
+    // VENDOR ORDER ACCESS
+    // --------------------------------------------
+
+    if (actorRole === 3) {
+      if (
+        !actorHub ||
+        actorHub === "HUB001" ||
+        orderHub === "HUB001" ||
+        actorHub !== orderHub ||
+        isExistingShiprocketOrder
+      ) {
+        return res.status(403).json({
+          success: false,
+          message: "This order is not assigned to your vendor hub.",
+        });
+      }
+    }
+
+    // --------------------------------------------
+    // SUPER ADMIN / ADMIN ORDER ACCESS
+    // --------------------------------------------
+
+    if ([1, 2].includes(actorRole)) {
+      // Never convert an existing vendor order
+      // into a Shiprocket order.
+      if (isExistingVendorOrder) {
+        return res.status(403).json({
+          success: false,
+          message: "This order belongs to vendor delivery.",
+        });
+      }
+
+      // HUB001 is exclusively reserved for ManaGanuga.
+      // Check vendor assignment only for other hubs.
+      if (orderHub !== "HUB001" && !isExistingShiprocketOrder) {
+        const vendorResult = await pool.query(
+          `
+      SELECT 1
+      FROM public.user_info ui
+      INNER JOIN public.user_login ul
+        ON ul.user_id = ui.user_id
+      WHERE ul.role = 3
+        AND ul.is_active = 1
+        AND UPPER(TRIM(ui.hubid)) = $1
+      LIMIT 1
+      `,
+          [orderHub || null],
+        );
+
+        if (vendorResult.rowCount > 0) {
+          return res.status(403).json({
+            success: false,
+            message: "This order is assigned to an active vendor.",
+          });
+        }
+      }
+    }
+    // Accept only pending orders.
+    const existingStatus = String(existingOrder.status || "")
+      .trim()
+      .toUpperCase();
+
+    if (
+      !["PLACED", "PENDING"].includes(existingStatus) ||
+      existingOrder.admin_verified === true ||
+      existingOrder.admin_accepted === true ||
+      existingOrder.tracking_number
+    ) {
+      return res.status(409).json({
+        success: false,
+        message: "This order is not eligible for acceptance.",
+      });
+    }
+
+    // Prevent SELF acceptance when a Shiprocket creation
+    // or AWB attempt has already been recorded.
+    if (delivery_method === "SELF") {
+      const shipmentAttempt = await pool.query(
+        `
+    SELECT 1
+    FROM public.shiprocket_log
+    WHERE order_id = $1
+      AND operation IN (
+        'CREATE_SHIPMENT_ATTEMPT',
+        'CREATE_SHIPMENT',
+        'CREATE_SHIPMENT_RESULT',
+        'AWB_ASSIGNMENT_ATTEMPT',
+        'AWB_ASSIGNMENT',
+        'AWB_ASSIGNMENT_RESULT'
+      )
+    LIMIT 1
+    `,
+        [String(existingOrder.id)],
+      );
+
+      if (shipmentAttempt.rowCount > 0) {
+        return res.status(409).json({
+          success: false,
+          message:
+            "A Shiprocket shipment attempt already exists. Reconciliation is required before SELF acceptance.",
+        });
+      }
+    }
+    // --------------------------------
+    // GET CONFIRMED ORDER PACKAGING
+    // --------------------------------
+
+    let savedPackage = null;
+    let outerBox = null; //added
+    acceptanceStage = "PACKAGING_VALIDATION";
+    if (String(delivery_method).toUpperCase() === "MANAGANUGA") {
+      const packageResult = await pool.query(
+        `
+      SELECT
+        pckg_id,
+        pckg_name,
+        pckg_type,
+        dead_wt,
+        vol_wt,
+        chargeable_wt,
+        length,
+        breadth,
+        height,
+        pck_weight,
+        max_weight,
+        capacity_value,
+        capacity_unit,
+        gross_pckg_wt,
+        packing_status
+      FROM public.order_packages
+      WHERE order_id = $1
+        AND packing_status IN ('CONFIRMED', 'PACKED')
+      LIMIT 1
+    `,
+        [String(existingOrder.order_id)],
+      );
+
+      if (packageResult.rows.length === 0) {
+        await logAcceptanceFailure(
+          "PACKAGING_VALIDATION",
+          "Confirmed packaging details not found",
+        );
+
+        return res.status(400).json({
+          success: false,
+          message:
+            "Confirmed packaging details not found. Please confirm the order packages before accepting the order.",
+        });
+      }
+
+      savedPackage = packageResult.rows[0];
+      if (
+        !Array.isArray(savedPackage.length) ||
+        !Array.isArray(savedPackage.breadth) ||
+        !Array.isArray(savedPackage.height) ||
+        savedPackage.length.length === 0 ||
+        savedPackage.length.length !== savedPackage.breadth.length ||
+        savedPackage.length.length !== savedPackage.height.length ||
+        !savedPackage.length.every(
+          (v) => Number.isFinite(Number(v)) && Number(v) > 0,
+        ) ||
+        !savedPackage.breadth.every(
+          (v) => Number.isFinite(Number(v)) && Number(v) > 0,
+        ) ||
+        !savedPackage.height.every(
+          (v) => Number.isFinite(Number(v)) && Number(v) > 0,
+        )
+      ) {
+        await logAcceptanceFailure(
+          "PACKAGING_VALIDATION",
+          "Invalid package dimensions",
+        );
+        return res.status(400).json({
+          success: false,
+          message:
+            "Invalid package dimensions. Please check the saved packaging details.",
+        });
+      }
+
+      // Calculate the dimensions of one common outer shipping box.
+      outerBox = AdminOrder.calculateOuterBoxDimensions(
+        savedPackage.length.map((length, index) => ({
+          length,
+          breadth: savedPackage.breadth[index],
+          height: savedPackage.height[index],
+        })),
+      );
+
+      console.log("CALCULATED COMMON OUTER BOX:", outerBox);
+      if (
+        !outerBox ||
+        !Number.isFinite(Number(outerBox.length)) ||
+        !Number.isFinite(Number(outerBox.breadth)) ||
+        !Number.isFinite(Number(outerBox.height)) ||
+        Number(outerBox.length) <= 0 ||
+        Number(outerBox.breadth) <= 0 ||
+        Number(outerBox.height) <= 0
+      ) {
+        await logAcceptanceFailure(
+          "PACKAGING_VALIDATION",
+          "Unable to calculate valid outer shipping box dimensions",
+        );
+        return res.status(400).json({
+          success: false,
+          message: "Unable to calculate valid outer shipping box dimensions.",
+        });
+      }
+      if (
+        !Number.isFinite(Number(savedPackage.dead_wt)) ||
+        Number(savedPackage.dead_wt) <= 0
+      ) {
+        await logAcceptanceFailure(
+          "PACKAGING_VALIDATION",
+          "Invalid package dead weight",
+        );
+        return res.status(400).json({
+          success: false,
+          message:
+            "Invalid package dead weight. Please check the saved packaging.",
+        });
+      }
+
+      console.log("CONFIRMED ORDER PACKAGING:", {
+        order_id: existingOrder.order_id,
+        pckg_id: savedPackage.pckg_id,
+        dead_wt: savedPackage.dead_wt,
+        vol_wt: savedPackage.vol_wt,
+        chargeable_wt: savedPackage.chargeable_wt,
+        length: savedPackage.length,
+        breadth: savedPackage.breadth,
+        height: savedPackage.height,
       });
     }
     // Prevent duplicate shipment creation.
@@ -308,6 +784,13 @@ const verifyAdminOrder = async (req, res) => {
       String(delivery_method).toUpperCase() === "MANAGANUGA" &&
       existingOrder.tracking_number
     ) {
+      await logAcceptanceFailure(
+        "DUPLICATE_SHIPMENT_CHECK",
+        "Shipment already exists for this order",
+        {
+          existing_awb: String(existingOrder.tracking_number),
+        },
+      );
       return res.status(409).json({
         success: false,
         message: "Shipment already exists for this order.",
@@ -320,6 +803,14 @@ const verifyAdminOrder = async (req, res) => {
       existingOrder.admin_verified === true ||
       existingOrder.admin_accepted === true
     ) {
+      await logAcceptanceFailure(
+        "DUPLICATE_ACCEPTANCE_CHECK",
+        "This order has already been accepted",
+        {
+          admin_verified: existingOrder.admin_verified,
+          admin_accepted: existingOrder.admin_accepted,
+        },
+      );
       return res.status(409).json({
         success: false,
         message: "This order has already been accepted.",
@@ -337,71 +828,188 @@ const verifyAdminOrder = async (req, res) => {
     // VERIFY / ACCEPT ORDER
     // --------------------------------
 
+    // const order = await AdminOrder.verifyAdminOrder(id, {
+    //   status: status || "PROCESSING",
+    //   delivery_method,
+    // });
+
+    // if (!order) {
+    //   return res.status(404).json({
+    //     success: false,
+    //     message: "Order not found",
+    //   });
+    // }
+    // const requiresShiprocket =
+    //   String(delivery_method).toUpperCase() === "MANAGANUGA" &&
+    //   isShiprocketEnabled;
+
+    let order = existingOrder;
+
+    // SELF delivery only.
+    // No packaging or Shiprocket shipment creation.
+    if (delivery_method === "SELF") {
+      order = await AdminOrder.verifyAdminOrder(id, {
+        status: "PROCESSING",
+        delivery_method: "SELF",
+      });
  const order = await AdminOrder.verifyAdminOrder(id, {
   status: status || "PROCESSING",
   delivery_method,
   changed_by: req.authenticatedUser?.id ?? null,
 });
 
-    if (!order) {
-      return res.status(404).json({
-        success: false,
-        message: "Order not found",
-      });
+      if (!order) {
+        return res.status(409).json({
+          success: false,
+          message: "Order could not be accepted.",
+        });
+      }
     }
 
     // --------------------------------
     // CREATE ORDER ACCEPTANCE NOTIFICATION FOR ADMIN
     // --------------------------------
-    try {
-      const acceptedByUserId = String(req.body?.acceptedByUserId || "").trim();
 
-      if (!acceptedByUserId) {
-        console.warn(
-          `Admin acceptance notification skipped: acceptedByUserId missing for order ${order.id}`,
-        );
-      } else {
-        // Resolve the customer ID for the notification message.
-        const customerResult = await pool.query(
-          `
-          SELECT user_id
-          FROM public.orders
-          WHERE id = $1::integer
-          LIMIT 1
-          `,
-          [Number(order.id)],
-        );
+    const sendAcceptanceNotification = async () => {
+      try {
+        const acceptedByUserId = loggedInUserId;
 
-        const customerUserId = customerResult.rows[0]?.user_id;
+        if (!acceptedByUserId) {
+          console.warn(
+            `Admin acceptance notification skipped: acceptedByUserId missing for order ${order.id}`,
+          );
+        } else {
+          // Resolve the customer ID for the notification message.
+          const customerResult = await pool.query(
+            `
+        SELECT user_id
+        FROM public.orders
+        WHERE id = $1::integer
+        LIMIT 1
+        `,
+            [Number(order.id)],
+          );
 
-        await Notification.createNotification({
-          userId: acceptedByUserId,
-          title: "Order Accepted Successfully",
-          message: `Order ${order.order_id || order.id} for customer ${customerUserId || "Unknown"} has been verified and accepted.`,
-          type: "ORDER_ACCEPTED",
-          referenceId: Number(order.id) || null,
-        });
+          const customerUserId = customerResult.rows[0]?.user_id;
 
-        console.log(
-          `ORDER ACCEPTANCE NOTIFICATION CREATED: Order ${order.id}, Admin ${acceptedByUserId}`,
+          await Notification.createNotification({
+            userId: acceptedByUserId,
+            title: "Order Accepted Successfully",
+            message: `Order ${order.order_id || order.id} for customer ${customerUserId || "Unknown"} has been verified and accepted.`,
+            type: "ORDER_ACCEPTED",
+            referenceId: Number(order.id) || null,
+          });
+
+          console.log(
+            `ORDER ACCEPTANCE NOTIFICATION CREATED: Order ${order.id}, Admin ${acceptedByUserId}`,
+          );
+        }
+      } catch (notificationError) {
+        void logException(notificationError);
+        console.error(
+          `ORDER ACCEPTANCE NOTIFICATION FAILED FOR ORDER ${order.id}:`,
+          notificationError.message,
         );
       }
-    } catch (notificationError) {
-      void logException(notificationError);
-      console.error(
-        `ORDER ACCEPTANCE NOTIFICATION FAILED FOR ORDER ${order.id}:`,
-        notificationError.message,
-      );
-    }
+    };
 
+    // if (!requiresShiprocket) {
+    //   await sendAcceptanceNotification();
+    // }
+    // --------------------------------
+    // COMMON ORDER CONFIRMATION SMS
+    // --------------------------------
+
+    const sendOrderConfirmationSMS = async () => {
+      try {
+        const customerPhone = String(existingOrder.customer_phone || "").trim();
+
+        const templateId = process.env.SMS_ORDER_CONFIRMED_TEMPLATE_ID;
+
+        if (!customerPhone) {
+          console.warn(
+            `ORDER CONFIRMATION SMS SKIPPED: No mobile number for order ${order.id}`,
+          );
+          return;
+        }
+
+        if (!templateId) {
+          console.error(
+            "ORDER CONFIRMATION SMS FAILED: Template ID is missing",
+          );
+          return;
+        }
+
+        const confirmationMessage = `ManaGanuga: Order ${order.id} confirmed successfully. Thank you for shopping with us.`;
+
+        const smsResponse = await sendSMS(
+          customerPhone,
+          confirmationMessage,
+          templateId,
+        );
+
+        const responseText =
+          typeof smsResponse === "string"
+            ? smsResponse
+            : JSON.stringify(smsResponse ?? null);
+
+        const campaignId =
+          smsResponse?.campid ||
+          responseText.match(/["']?campid["']?\s*:\s*["']([^"']+)["']/i)?.[1];
+
+        if (campaignId) {
+          console.log(
+            `ORDER CONFIRMATION SMS ACCEPTED BY PROVIDER: Order ${order.id}, Delivery Method: ${delivery_method}`,
+          );
+        } else {
+          console.error(
+            `ORDER CONFIRMATION SMS FAILED OR UNCONFIRMED: Order ${order.id}, Delivery Method: ${delivery_method}`,
+          );
+        }
+      } catch (smsError) {
+        void logException(smsError);
+
+        console.error(
+          `ORDER CONFIRMATION SMS FAILED FOR ORDER ${order.id}:`,
+          smsError.message,
+        );
+      }
+    };
+
+    // SELF delivery acceptance
+    if (!requiresShiprocket) {
+      await sendAcceptanceNotification();
+      await sendOrderConfirmationSMS();
+    }
     // --------------------------------
     // MANAGANUGA DELIVERY
     // --------------------------------
 
     if (String(delivery_method).toUpperCase() === "MANAGANUGA") {
+      // --------------------------------
+      // TEMPORARILY SKIP SHIPROCKET
+      // --------------------------------
+
+      // if (
+      //   String(delivery_method).toUpperCase() === "MANAGANUGA" &&
+      //   !isShiprocketEnabled
+      // ) {
+      //   console.log(
+      //     `SHIPROCKET DISABLED: Skipping shipment creation for order ${order.id}`,
+      //   );
+
+      //   return res.status(200).json({
+      //     success: true,
+      //     message:
+      //       "Order verified and accepted successfully. Shiprocket shipment creation is temporarily disabled.",
+      //     data: order,
+      //     shipment: null,
+      //     shipment_skipped: true,
+      //   });
+      // }
       // console.log(`Creating Xpressbees shipment for order ${order.id}`);
       console.log(`Creating Shiprocket shipment for order ${order.id}`);
-
+      acceptanceStage = "CUSTOMER_VALIDATION";
       if (!existingOrder.customer_name) {
         throw new Error("Customer name is missing");
       }
@@ -425,190 +1033,106 @@ const verifyAdminOrder = async (req, res) => {
       if (!existingOrder.pincode) {
         throw new Error("Customer pincode is missing");
       }
+      // --------------------------------
+      // SHIPROCKET PICKUP LOCATION
+      // Independent of vendor hub assignment
+      // --------------------------------
 
-      const hub = await findActiveHubForPincode(existingOrder.pincode);
+      acceptanceStage = "PICKUP_LOCATION_SELECTION";
 
-      const hubUpdateResult = await pool.query(
-        `
-  UPDATE public.orders
-  SET hubcode = $1
-  WHERE id = $2
-  RETURNING hubcode
-  `,
-        [hub.id, order.id],
+      const shiprocketHub = {
+        id: "HUB001",
+        pincode: "500018",
+      };
+
+      // Always use the registered ManaGanuga pickup warehouse.
+      const pickupLocation = await shiprocketService.getPickupLocationByPincode(
+        shiprocketHub.pincode,
       );
 
-      if (hubUpdateResult.rowCount === 0) {
-        throw new Error(`Could not save hubcode for order ${order.id}`);
-      }
-
-      console.log("ORDER HUBCODE SAVED:", {
+      await logShiprocketAcceptance({
         orderId: order.id,
-        hubcode: hubUpdateResult.rows[0].hubcode,
+        operation: "PICKUP_LOCATION_SELECTION",
+        stage: "PICKUP_LOCATION_MATCHED",
+        success: true,
+        details: {
+          hubcode: shiprocketHub.id,
+          hub_pincode: shiprocketHub.pincode,
+          pickup_location: pickupLocation,
+        },
       });
 
-      // Find the registered Shiprocket pickup location using
-      const pickupLocation = await shiprocketService.getPickupLocationByPincode(
-        hub.pincode,
-      );
-
-      console.log("SELECTED HUB AND SHIPROCKET PICKUP LOCATION:", {
-        hubId: hub.id,
-        hubPincode: hub.pincode,
+      console.log("SHIPROCKET PICKUP LOCATION SELECTED:", {
+        hubId: shiprocketHub.id,
+        hubPincode: shiprocketHub.pincode,
         pickupLocation,
       });
+      //     acceptanceStage = "HUB_ASSIGNMENT";
+      //     const hub = await findActiveHubForPincode(existingOrder.pincode);
+
+      //     const hubUpdateResult = await pool.query(
+      //       `
+      // UPDATE public.orders
+      // SET hubcode = $1
+      // WHERE id = $2
+      // RETURNING hubcode
+      // `,
+      //       [hub.id, order.id],
+      //     );
+
+      //     if (hubUpdateResult.rowCount === 0) {
+      //       throw new Error(`Could not save hubcode for order ${order.id}`);
+      //     }
+
+      //     console.log("ORDER HUBCODE SAVED:", {
+      //       orderId: order.id,
+      //       hubcode: hubUpdateResult.rows[0].hubcode,
+      //     });
+      //     await logShiprocketAcceptance({
+      //       orderId: order.id,
+      //       operation: "HUB_ASSIGNMENT",
+      //       stage: "HUBCODE_SAVED",
+      //       success: true,
+      //       details: {
+      //         hubcode: hubUpdateResult.rows[0].hubcode,
+      //         hub_pincode: String(hub.pincode),
+      //       },
+      //     });
+      //     // Find the registered Shiprocket pickup location using
+      //     // const pickupLocation = await shiprocketService.getPickupLocationByPincode(
+      //     //   hub.pincode,
+      //     // );
+      //     acceptanceStage = "PICKUP_LOCATION_SELECTION";
+
+      //     const pickupLocation = await shiprocketService.getPickupLocationByPincode(
+      //       hub.pincode,
+      //     );
+
+      //     await logShiprocketAcceptance({
+      //       orderId: order.id,
+      //       operation: "PICKUP_LOCATION_SELECTION",
+      //       stage: "PICKUP_LOCATION_MATCHED",
+      //       success: true,
+      //       details: {
+      //         hubcode: hub.id,
+      //         hub_pincode: String(hub.pincode),
+      //         pickup_location: pickupLocation,
+      //       },
+      //     });
+      //     console.log("SELECTED HUB AND SHIPROCKET PICKUP LOCATION:", {
+      //       hubId: hub.id,
+      //       hubPincode: hub.pincode,
+      //       pickupLocation,
+      //     });
 
       // Shiprocket requires the exact registered pickup-location name.
       const warehouse = {
         name: pickupLocation,
       };
-
+      acceptanceStage = "ORDER_ITEMS_VALIDATION";
       if (!existingOrder.items || existingOrder.items.length === 0) {
         throw new Error("Order items are missing");
       }
-
-      //   const isPaid =
-      //     String(order.payment_status || "").toUpperCase() === "PAID";
-
-      //   const paymentType = isPaid ? "prepaid" : "cod";
-
-      //   const collectableAmount = isPaid ? 0 : Number(order.total_amount);
-
-      //   // CREATE XPRESSBEES PAYLOAD
-
-      //   const shipmentPayload = {
-      //     order_number: String(order.id),
-
-      //     payment_type: paymentType,
-
-      //     order_amount: Number(order.total_amount),
-
-      //     package_weight: 500,
-
-      //     package_length: 10,
-
-      //     package_breadth: 10,
-
-      //     package_height: 10,
-
-      //     request_auto_pickup: "yes",
-
-      //     consignee: {
-      //       name: String(existingOrder.customer_name),
-
-      //       address: String(existingOrder.address),
-
-      //       address_2: "",
-
-      //       city: String(existingOrder.city),
-
-      //       state: String(existingOrder.state),
-
-      //       pincode: String(existingOrder.pincode),
-
-      //       phone: String(existingOrder.customer_phone),
-      //     },
-
-      //     pickup: {
-      //       warehouse_name: String(warehouse.name),
-
-      //       name: String(warehouse.contact_name),
-
-      //       address: String(warehouse.address),
-
-      //       address_2: "",
-
-      //       city: String(warehouse.city),
-
-      //       state: String(warehouse.state),
-
-      //       pincode: String(warehouse.pincode),
-
-      //       phone: String(warehouse.phone),
-      //     },
-
-      //     order_items: existingOrder.items.map((item) => ({
-      //       name: String(item.product_name),
-
-      //       qty: Number(item.quantity),
-
-      //       price: Number(item.unit_price),
-
-      //       sku: String(item.product_id),
-      //     })),
-
-      //     collectable_amount: collectableAmount,
-      //   };
-
-      //   console.log(
-      //     "XPRESSBEES ADMIN SHIPMENT PAYLOAD:",
-      //     JSON.stringify(shipmentPayload, null, 2),
-      //   );
-
-      //   // CREATE XPRESSBEES SHIPMENT
-
-      //   let shipment;
-
-      //   try {
-      //     shipment = await xpressbeesService.createShipment(shipmentPayload);
-
-      //     console.log(
-      //       "XPRESSBEES ADMIN SHIPMENT RESPONSE:",
-      //       JSON.stringify(shipment, null, 2),
-      //     );
-      //   } catch (shipmentError) {
-      //     console.error(
-      //       "XPRESSBEES ADMIN SHIPMENT ERROR:",
-      //       shipmentError.response?.data || shipmentError.message,
-      //     );
-
-      //     throw new Error(
-      //       shipmentError.response?.data?.message ||
-      //         shipmentError.message ||
-      //         "Xpressbees shipment creation failed",
-      //     );
-      //   }
-
-      //   // GET AWB NUMBER
-
-      //   const awbNumber =
-      //     shipment?.awb_number ||
-      //     shipment?.awb ||
-      //     shipment?.tracking_number ||
-      //     shipment?.awbNumber ||
-      //     shipment?.data?.awb_number ||
-      //     shipment?.data?.awb ||
-      //     shipment?.data?.tracking_number;
-
-      //   if (!awbNumber) {
-      //     console.error("Xpressbees response did not contain AWB:", shipment);
-
-      //     throw new Error(
-      //       "Xpressbees shipment created but AWB number was not returned",
-      //     );
-      //   }
-
-      //   // SAVE SHIPMENT DETAILS
-
-      //   const updatedOrder = await AdminOrder.updateShipmentDetails(order.id, {
-      //     tracking_number: String(awbNumber),
-      //     courier_name: "Xpressbees",
-      //   });
-
-      //   return res.status(200).json({
-      //     success: true,
-
-      //     message:
-      //       "Order verified, accepted and Xpressbees shipment created successfully",
-
-      //     data: updatedOrder,
-
-      //     shipment,
-      //   });
-      // }
-
-      // const isPaid =
-      //   String(order.payment_status || "").toUpperCase() === "PAID";
 
       const shipmentPayload = {
         order: {
@@ -641,20 +1165,26 @@ const verifyAdminOrder = async (req, res) => {
           sku: String(item.product_id),
         })),
 
-        // Existing weight was 500 grams; Shiprocket expects kilograms.
+        // Read actual combined package weight from order_packages.
+        // Dimensions will be mapped after confirming the physical parcel arrangement.
         packageDetails: {
-          weight: 0.5,
-          length: 10,
-          breadth: 10,
-          height: 10,
+          weight: Number(savedPackage.dead_wt),
+          length: outerBox.length,
+          breadth: outerBox.breadth,
+          height: outerBox.height,
         },
       };
 
+      // let shipment;
+
+      // try {
+      //   console.log("CALLING shiprocketService.createShipment()");
       let shipment;
+
+      acceptanceStage = "SHIPMENT_CREATION";
 
       try {
         console.log("CALLING shiprocketService.createShipment()");
-
         shipment = await shiprocketService.createShipment(shipmentPayload);
 
         console.log("SHIPROCKET SHIPMENT RESPONSE SUMMARY:", {
@@ -680,46 +1210,18 @@ const verifyAdminOrder = async (req, res) => {
         console.error("ORDER ID:", order.id);
         console.error("HTTP STATUS:", httpStatus);
 
-        throw new Error(
+        const safeError = new Error(
           `Shiprocket shipment creation failed${
             httpStatus ? ` (${httpStatus})` : ""
           }. Check shiprocket_log for sanitized API details.`,
         );
+
+        safeError.httpStatus = httpStatus;
+
+        throw safeError;
       }
 
-      // let shipment;
-
-      // try {
-      //   shipment = await shiprocketService.createShipment(shipmentPayload);
-
-      //   console.log(
-      //     "SHIPROCKET ADMIN SHIPMENT RESPONSE:",
-      //     JSON.stringify(shipment, null, 2),
-      //   );
-      // } catch (shipmentError) {
-      //   const shiprocketError = shipmentError.response?.data;
-      //   console.error(
-      //     "SHIPROCKET ADMIN SHIPMENT ERROR:",
-      //     shiprocketError || shipmentError.message,
-      //   );
-
-      //   const shiprocketDetails =
-      //     shiprocketError?.message ||
-      //     (shiprocketError?.errors
-      //       ? JSON.stringify(shiprocketError.errors)
-      //       : shiprocketError
-      //         ? JSON.stringify(shiprocketError)
-      //         : shipmentError.message);
-
-      //   throw new Error(
-      //     `Shiprocket request failed${
-      //       shipmentError.response?.status
-      //         ? ` (${shipmentError.response.status})`
-      //         : ""
-      //     }: ${shiprocketDetails || "Unknown provider error"}`,
-      //   );
-      // }
-
+      acceptanceStage = "AWB_VERIFICATION";
       const awbNumber =
         shipment?.awb_code ||
         shipment?.awb?.response?.data?.awb_code ||
@@ -735,69 +1237,211 @@ const verifyAdminOrder = async (req, res) => {
               ? Object.keys(shipment)
               : [],
         });
-
         throw new Error(
           "Shiprocket order may have been created, but an AWB was not returned. Check Shiprocket before retrying.",
         );
       }
+      acceptanceAwb = String(awbNumber);
 
       console.log(
         `SHIPROCKET AWB VERIFIED: Order ${order.id}, AWB ${awbNumber}`,
       );
 
-      // const updatedOrder = await AdminOrder.updateShipmentDetails(order.id, {
-      //   tracking_number: String(awbNumber),
-      //   courier_name: "Shiprocket",
-      // });
-      const updatedOrder = await AdminOrder.updateShipmentDetails(order.id, {
+      acceptanceStage = "LOCAL_ORDER_ACCEPTANCE";
+
+      const updatedOrder = await AdminOrder.verifyAdminOrder(order.id, {
+        status: "PROCESSING",
+        delivery_method: "MANAGANUGA",
         tracking_number: String(awbNumber),
-        courier_name: "Shiprocket",
+        courier_name: shipment?.courier_name || "Shiprocket",
+        hubcode: orderHub || shiprocketHub.id,
       });
 
       if (!updatedOrder) {
         throw new Error(
-          "Order shipment details were not updated. No matching order found.",
+          "Shiprocket AWB generated, but order acceptance could not be completed.",
         );
       }
+
+      order = updatedOrder;
+      // --------------------------------
+      // SYNC ACTUAL SHIPROCKET STATUS
+      // --------------------------------
+
+      try {
+        let actualStatus = null;
+        let statusSource = null;
+
+        const awb = String(awbNumber).trim();
+
+        const shiprocketOrderId = shipment?.order?.order_id || null;
+
+        // First priority: actual AWB tracking status.
+        try {
+          const trackingResponse = await shiprocketService.trackShipment(
+            awb,
+            order.id,
+          );
+
+          const extractedStatus = shiprocketService.extractShiprocketStatus(
+            trackingResponse,
+            awb,
+          );
+
+          if (extractedStatus?.status) {
+            actualStatus = extractedStatus.status;
+            statusSource = "AWB_TRACKING";
+          }
+        } catch (trackingError) {
+          console.warn("INITIAL SHIPROCKET TRACKING UNAVAILABLE:", order.id);
+        }
+
+        // Second priority: Shiprocket dashboard order status.
+        if (!actualStatus && shiprocketOrderId) {
+          try {
+            const remoteOrderStatus = await shiprocketService.getOrderStatus(
+              shiprocketOrderId,
+              order.id,
+            );
+
+            if (
+              typeof remoteOrderStatus?.status === "string" &&
+              remoteOrderStatus.status.trim()
+            ) {
+              actualStatus = remoteOrderStatus.status.trim();
+              statusSource = "SHIPROCKET_ORDER";
+            }
+          } catch (statusError) {
+            console.warn(
+              "INITIAL SHIPROCKET ORDER STATUS UNAVAILABLE:",
+              order.id,
+            );
+          }
+        }
+
+        if (actualStatus) {
+          const previousStatus = order.status;
+
+          const syncedOrder = await AdminOrder.updateShiprocketOrderStatus(
+            order.id,
+            awb,
+            actualStatus,
+            previousStatus,
+          );
+
+          if (syncedOrder) {
+            order = {
+              ...order,
+              ...syncedOrder,
+            };
+          }
+
+          await logShiprocketAcceptance({
+            orderId: order.id,
+            operation: "ORDER_STATUS_SYNC",
+            awb,
+            stage: "INITIAL_STATUS_SYNC",
+            success: Boolean(syncedOrder),
+            message: syncedOrder ? null : "Local status update was not applied",
+            details: {
+              previous_status: previousStatus,
+              shiprocket_status: actualStatus,
+              updated_status: syncedOrder?.status || null,
+              status_source: statusSource,
+              shiprocket_order_id: shiprocketOrderId,
+            },
+          });
+        } else {
+          await logShiprocketAcceptance({
+            orderId: order.id,
+            operation: "ORDER_STATUS_SYNC",
+            awb,
+            stage: "INITIAL_STATUS_SYNC",
+            success: false,
+            message: "Actual Shiprocket status is unavailable",
+            details: {
+              existing_status: order.status,
+              shiprocket_order_id: shiprocketOrderId,
+            },
+          });
+        }
+      } catch (syncError) {
+        console.error("INITIAL SHIPROCKET STATUS SYNC FAILED:", order.id);
+
+        // Do not fail an already successful shipment acceptance.
+        try {
+          await logShiprocketAcceptance({
+            orderId: order.id,
+            operation: "ORDER_STATUS_SYNC",
+            awb: awbNumber,
+            stage: "INITIAL_STATUS_SYNC",
+            success: false,
+            message: "Initial status synchronization failed",
+          });
+        } catch (logError) {
+          console.error("STATUS SYNC LOG FAILED");
+        }
+      }
+
+      await logShiprocketAcceptance({
+        orderId: order.id,
+        operation: "ORDER_ACCEPTANCE",
+        awb: awbNumber,
+        stage: "LOCAL_ORDER_ACCEPTANCE",
+        success: true,
+        details: {
+          admin_verified: order.admin_verified,
+          admin_accepted: order.admin_accepted,
+          order_status: order.status,
+          tracking_number: String(awbNumber),
+          shipment_id:
+            shipment?.shipment_id || shipment?.order?.shipment_id || null,
+        },
+      });
+
+      acceptanceStage = "ORDER_ACCEPTANCE_COMPLETED";
+
+      // Send admin notification only after successful acceptance.
+      await sendAcceptanceNotification();
 
       // Send order-confirmation SMS only after AWB verification.
-      try {
-        const customerPhone = existingOrder.customer_phone;
+      // try {
+      //   const customerPhone = existingOrder.customer_phone;
 
-        if (customerPhone) {
-          const confirmationMessage =
-            `ManaGanuga: Order ${order.id} confirmed successfully. ` +
-            `AWB: ${awbNumber}. Thank you for shopping with us.`;
+      //   if (customerPhone) {
+      //     const confirmationMessage =
+      //       `ManaGanuga: Order ${order.id} confirmed successfully. ` +
+      //       `AWB: ${awbNumber}. Thank you for shopping with us.`;
 
-          await sendSMS(
-            String(customerPhone),
-            confirmationMessage,
-            process.env.SMS_ORDER_CONFIRMED_TEMPLATE_ID,
-          );
+      //     await sendSMS(
+      //       String(customerPhone),
+      //       confirmationMessage,
+      //       process.env.SMS_ORDER_CONFIRMED_TEMPLATE_ID,
+      //     );
 
-          console.log(
-            `ORDER CONFIRMATION SMS SENT: Order ${order.id}, AWB ${awbNumber}`,
-          );
-        } else {
-          console.warn(
-            `ORDER CONFIRMATION SMS SKIPPED: No mobile number for order ${order.id}`,
-          );
-        }
-      } catch (smsError) {
-        void logException(smsError);
-        console.error(
-          `ORDER CONFIRMATION SMS FAILED FOR ORDER ${order.id}:`,
-          smsError.message,
-        );
-      }
-
-      
+      //     console.log(
+      //       `ORDER CONFIRMATION SMS SENT: Order ${order.id}, AWB ${awbNumber}`,
+      //     );
+      //   } else {
+      //     console.warn(
+      //       `ORDER CONFIRMATION SMS SKIPPED: No mobile number for order ${order.id}`,
+      //     );
+      //   }
+      // } catch (smsError) {
+      //   void logException(smsError);
+      //   console.error(
+      //     `ORDER CONFIRMATION SMS FAILED FOR ORDER ${order.id}:`,
+      //     smsError.message,
+      //   );
+      // }
+      // Send customer SMS after successful Shiprocket acceptance.
+      await sendOrderConfirmationSMS();
 
       return res.status(200).json({
         success: true,
         message:
           "Order verified, accepted and Shiprocket shipment created successfully",
-        data: updatedOrder,
+        data: order,
         shipment,
       });
     }
@@ -809,125 +1453,104 @@ const verifyAdminOrder = async (req, res) => {
       message: "Order verified and accepted successfully",
       data: order,
     });
-   
   } catch (error) {
+    if (requiresShiprocket) {
+      const safeFailureMessages = {
+        INITIAL_VALIDATION: "Initial order acceptance validation failed",
+
+        ACCEPTANCE_LOCK: "Unable to acquire order acceptance lock",
+
+        ORDER_LOOKUP: "Unable to retrieve order details",
+
+        PACKAGING_VALIDATION: "Unable to validate order packaging",
+
+        CUSTOMER_VALIDATION: "Required customer delivery details are missing",
+
+        HUB_ASSIGNMENT: "Unable to resolve or save order hub",
+
+        PICKUP_LOCATION_SELECTION:
+          "Unable to resolve Shiprocket pickup location",
+
+        ORDER_ITEMS_VALIDATION: "Unable to validate order items",
+
+        SHIPMENT_CREATION:
+          "Shiprocket shipment creation failed. Check service operation logs",
+
+        AWB_VERIFICATION: "Unable to verify Shiprocket AWB",
+
+        LOCAL_ORDER_ACCEPTANCE:
+          "Unable to complete local order acceptance after AWB generation",
+
+        ORDER_ACCEPTANCE_COMPLETED:
+          "An error occurred after local order acceptance",
+      };
+
+      await logShiprocketAcceptance({
+        orderId: req.params.id,
+        operation: "ORDER_ACCEPTANCE",
+        awb: acceptanceAwb,
+        stage: acceptanceStage,
+        success: false,
+        message:
+          safeFailureMessages[acceptanceStage] ||
+          "Shiprocket order acceptance failed",
+        details: {
+          awb_generated: Boolean(acceptanceAwb),
+          http_status: error.httpStatus ?? error.response?.status ?? null,
+        },
+      });
+    }
+
     void logException(error);
     console.error("VERIFY ADMIN ORDER ERROR:", error);
-
-    // --------------------------------
-    // LOG ORDER VERIFICATION / SHIPMENT FAILURE
-    // --------------------------------
 
     return res.status(500).json({
       success: false,
       message: error.message,
     });
+  } finally {
+    try {
+      if (lockClient) {
+        let releaseError = null;
+
+        try {
+          if (lockAcquired) {
+            const unlockResult = await lockClient.query(
+              `
+            SELECT pg_advisory_unlock(
+              $1::integer,
+              $2::integer
+            ) AS released
+            `,
+              [5001, lockOrderId],
+            );
+
+            if (unlockResult.rows[0]?.released !== true) {
+              throw new Error("Order acceptance lock release failed.");
+            }
+
+            console.log("ORDER ACCEPTANCE LOCK RELEASED:", lockOrderId);
+          }
+        } catch (lockError) {
+          releaseError = lockError;
+
+          console.error(
+            "ORDER ACCEPTANCE LOCK RELEASE ERROR:",
+            lockError.message,
+          );
+        } finally {
+          lockClient.release(releaseError || undefined);
+        }
+      }
+    } finally {
+      // Release only if this request acquired the slot.
+      if (acceptanceSlotAcquired) {
+        shiprocketAcceptanceInProgress = false;
+      }
+    }
   }
 };
-/* --------------------------------
-   GET LIVE SHIPROCKET TRACKING
--------------------------------- */
 
-// const getShiprocketTracking = async (req, res) => {
-//   try {
-//     const { id } = req.params;
-
-//     // Find the order using its internal database ID.
-//     const order = await AdminOrder.getAdminOrderById(id);
-
-//     if (!order) {
-//       const deliveryMethod = String(order.delivery_method || "")
-//         .trim()
-//         .toUpperCase()
-//         .replace(/[\s-]+/g, "_");
-
-//       if (!["MANAGANUGA", "MANA_GANUGA"].includes(deliveryMethod)) {
-//         return res.status(400).json({
-//           success: false,
-//           message:
-//             "Shiprocket tracking is available only for ManaGanuga deliveries",
-//         });
-//       }
-//       return res.status(404).json({
-//         success: false,
-//         message: "Order not found",
-//       });
-//     }
-
-//     const awb = String(order.tracking_number || "").trim();
-
-//     if (!awb) {
-//       return res.status(404).json({
-//         success: false,
-//         message: "No Shiprocket AWB is assigned to this order",
-//         data: {
-//           order_id: order.id,
-//           user_id: order.user_id,
-//           tracking_number: null,
-//           tracking_status: null,
-//         },
-//       });
-//     }
-
-//     // Fetch the latest status from Shiprocket.
-//     const trackingResponse = await shiprocketService.trackShipment(
-//       awb,
-//       order.id,
-//     );
-
-//     const trackingData = trackingResponse?.tracking_data || {};
-//     const shipmentTrack = Array.isArray(trackingData.shipment_track)
-//       ? trackingData.shipment_track
-//       : [];
-
-//     const shipment = shipmentTrack[0] || {};
-
-//     const activities = Array.isArray(trackingData.shipment_track_activities)
-//       ? trackingData.shipment_track_activities
-//       : [];
-
-//     return res.status(200).json({
-//       success: true,
-//       message: "Live Shiprocket tracking fetched successfully",
-//       data: {
-//         order_id: order.id,
-//         order_number: order.order_id,
-//         user_id: order.user_id,
-//         tracking_number: awb,
-//         courier_name: shipment.courier_name || order.courier_name || null,
-
-//         tracking_status:
-//           shipment.current_status ||
-//           trackingData.shipment_status ||
-//           trackingData.track_status ||
-//           "Tracking information unavailable",
-
-//         shipment_status: trackingData.shipment_status || null,
-//         track_status: trackingData.track_status || null,
-
-//         estimated_delivery_date: shipment.edd || trackingData.edd || null,
-
-//         delivered_date: shipment.delivered_date || null,
-
-//         activities,
-//         shipment_track: shipmentTrack,
-//       },
-//     });
-//   } catch (error) {
-//     console.error("GET SHIPROCKET TRACKING ERROR:", {
-//       orderId: req.params.id,
-//       httpStatus: error.response?.status || null,
-//       message: error.message,
-//     });
-
-//     return res.status(502).json({
-//       success: false,
-//       message:
-//         error.response?.data?.message ||
-//         "Unable to fetch live tracking from Shiprocket",
-//     });
-//   }
-// };
 /* --------------------------------
    GET LIVE SHIPROCKET TRACKING
 -------------------------------- */
@@ -1058,11 +1681,27 @@ const isShiprocketDelivered =
 
     // Update the ManaGanuga database order status.
     let updatedOrderStatus = order.status;
-
     if (isShiprocketCancelled) {
-      const updatedOrder = await AdminOrder.updateShiprocketCancellation(
-        order.id,
-      );
+      let updatedOrder;
+
+      try {
+        updatedOrder = await AdminOrder.updateShiprocketCancellation(order.id);
+      } catch (error) {
+        await logShiprocketAcceptance({
+          orderId: order.id,
+          operation: "CANCELLATION_SYNC",
+          awb,
+          stage: "DATABASE_STATUS_UPDATE",
+          success: false,
+          message: "Shiprocket cancellation database update failed",
+          details: {
+            previous_status: order.status,
+            shiprocket_order_status: shiprocketOrderStatus?.status || null,
+          },
+        });
+
+        throw error;
+      }
 
       if (updatedOrder) {
         updatedOrderStatus = updatedOrder.status;
@@ -1070,6 +1709,19 @@ const isShiprocketDelivered =
         console.log("SHIPROCKET CANCELLATION SYNCED TO DATABASE:", {
           orderId: updatedOrder.id,
           status: updatedOrder.status,
+        });
+
+        await logShiprocketAcceptance({
+          orderId: order.id,
+          operation: "CANCELLATION_SYNC",
+          awb,
+          stage: "DATABASE_STATUS_UPDATE",
+          success: true,
+          details: {
+            previous_status: order.status,
+            updated_status: updatedOrder.status,
+            shiprocket_order_status: shiprocketOrderStatus?.status || null,
+          },
         });
       } else {
         console.warn(
@@ -1079,6 +1731,19 @@ const isShiprocketDelivered =
             existingStatus: order.status,
           },
         );
+
+        await logShiprocketAcceptance({
+          orderId: order.id,
+          operation: "CANCELLATION_SYNC",
+          awb,
+          stage: "DATABASE_STATUS_UPDATE",
+          success: false,
+          message:
+            "Cancellation detected but local order status was not updated",
+          details: {
+            existing_status: order.status,
+          },
+        });
       }
     }
 
@@ -1164,6 +1829,51 @@ order_status: updatedOrderStatus,
     });
   }
 };
+
+/* --------------------------------
+   SAVE ORDER PACKAGING
+-------------------------------- */
+
+const saveOrderPackages = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { packages } = req.body || {};
+
+    const orderId = Number(id);
+
+    if (!Number.isInteger(orderId) || orderId <= 0) {
+      return res.status(400).json({
+        success: false,
+        message: "Valid order ID is required.",
+      });
+    }
+
+    if (!Array.isArray(packages) || packages.length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: "At least one package is required.",
+      });
+    }
+
+    const result = await AdminOrder.saveOrderPackages(orderId, packages);
+
+    return res.status(200).json({
+      success: true,
+      message: "Order packaging saved successfully.",
+      data: result,
+    });
+  } catch (error) {
+    void logException(error);
+
+    console.error("SAVE ORDER PACKAGES ERROR:", error);
+
+    return res.status(error.statusCode || 500).json({
+      success: false,
+      message: error.message || "Failed to save order packaging.",
+    });
+  }
+};
+
 module.exports = {
   // createAdminOrder,
   getAdminOrders,
@@ -1173,4 +1883,5 @@ module.exports = {
   // deleteAdminOrder,
   // deleteAllAdminOrders,
   verifyAdminOrder,
+  saveOrderPackages,
 };
