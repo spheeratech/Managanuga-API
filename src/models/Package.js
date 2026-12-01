@@ -110,6 +110,18 @@ const Package = {
 
     return result.rows[0] || null;
   },
-};
 
+  async delete(pckgId) {
+    const result = await pool.query(
+      `
+    DELETE FROM public.package_details
+    WHERE pckg_id = $1
+    RETURNING *
+    `,
+      [pckgId],
+    );
+
+    return result.rows[0] || null;
+  },
+};
 module.exports = Package;

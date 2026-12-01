@@ -234,10 +234,57 @@ const updatePackageStatus = async (req, res) => {
     });
   }
 };
+// --------------------------------------------------
+// DELETE PACKAGE
+// --------------------------------------------------
 
+const deletePackage = async (req, res) => {
+  try {
+    const pckgId = Number(req.params.pckgId);
+
+    if (!Number.isSafeInteger(pckgId) || pckgId <= 0) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid package ID",
+      });
+    }
+
+    const deleted = await Package.delete(pckgId);
+
+    if (!deleted) {
+      return res.status(404).json({
+        success: false,
+        message: "Package not found",
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: "Package deleted successfully",
+      data: deleted,
+    });
+  } catch (error) {
+    void logException(error);
+    console.error("Delete package error:", error);
+
+    if (error.code === "23503") {
+      return res.status(409).json({
+        success: false,
+        message:
+          "This package is referenced by other records and cannot be deleted. Please deactivate it instead.",
+      });
+    }
+
+    return res.status(500).json({
+      success: false,
+      message: "Failed to delete package",
+    });
+  }
+};
 module.exports = {
   getPackages,
   createPackage,
   updatePackage,
   updatePackageStatus,
+  deletePackage,
 };

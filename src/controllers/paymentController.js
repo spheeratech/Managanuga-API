@@ -41,7 +41,6 @@ const {
 const roundMoney = (amount) =>
   Math.round((Number(amount) + Number.EPSILON) * 100) / 100;
 
-
 const calculateSnapshotOrderLitres = (cartItems) => {
   if (!Array.isArray(cartItems) || cartItems.length === 0) {
     throw new Error("Checkout snapshot items are missing");
@@ -57,19 +56,16 @@ const calculateSnapshotOrderLitres = (cartItems) => {
       !Number.isFinite(weight) ||
       weight <= 0
     ) {
-      throw new Error("Invalid product quantity or weight in checkout snapshot");
+      throw new Error(
+        "Invalid product quantity or weight in checkout snapshot",
+      );
     }
 
     return total + quantity * getUnitLitres(weight);
   }, 0);
 };
 
-
-const isRazorpayTestMode = () =>
-  process.env.RAZORPAY_TEST_MODE === "true";
-
-
-
+const isRazorpayTestMode = () => process.env.RAZORPAY_TEST_MODE === "true";
 
 const applyCouponToCheckoutTotals = (checkoutTotals, couponPercentage) => {
   const subtotal = Number(
@@ -189,21 +185,21 @@ const createOrder = async (req, res) => {
     console.log("CREATE ORDER HIT");
     console.log("BODY:", req.body);
 
-const {
-  order_id,
-  user_id,
-  paymentType,
-  membershipPlanId,
-  buyNow,
-  productId,
-  variantId,
-  quantity,
-  address_id,
-  couponCode,
-  referralCode,
-  customerReferralId,
-  referralBonus = 0,
-} = req.body;
+    const {
+      order_id,
+      user_id,
+      paymentType,
+      membershipPlanId,
+      buyNow,
+      productId,
+      variantId,
+      quantity,
+      address_id,
+      couponCode,
+      referralCode,
+      customerReferralId,
+      referralBonus = 0,
+    } = req.body;
 
     const publicUserId = user_id;
 
@@ -262,11 +258,11 @@ const {
         });
       }
     }
-let actualAmount = 0;
-let payableAmount = 0;
-let checkoutTotals = null;
-let cartItems = [];
-let membershipPlanSnapshot = null;
+    let actualAmount = 0;
+    let payableAmount = 0;
+    let checkoutTotals = null;
+    let cartItems = [];
+    let membershipPlanSnapshot = null;
 
     /* =====================================================
        MEMBERSHIP PAYMENT
@@ -290,53 +286,50 @@ let membershipPlanSnapshot = null;
           message: "Membership plan not found",
         });
       }
-actualAmount = Number(plan.plan_price);
+      actualAmount = Number(plan.plan_price);
 
-payableAmount = Number(plan.plan_price);
+      payableAmount = Number(plan.plan_price);
 
-membershipPlanSnapshot = {
-  id: plan.id,
-  plan_name: plan.plan_name ?? null,
-  plan_price: Number(plan.plan_price),
-  plan_discount: plan.plan_discount ?? null,
-  wallet_bonus: Number(plan.wallet_bonus || 0),
-  discount_percentage: Number(plan.discount_percentage || 0),
-  monthly_claim: Number(plan.monthly_claim || 0),
-};
-
+      membershipPlanSnapshot = {
+        id: plan.id,
+        plan_name: plan.plan_name ?? null,
+        plan_price: Number(plan.plan_price),
+        plan_discount: plan.plan_discount ?? null,
+        wallet_bonus: Number(plan.wallet_bonus || 0),
+        discount_percentage: Number(plan.discount_percentage || 0),
+        monthly_claim: Number(plan.monthly_claim || 0),
+      };
     }
 
     /* =====================================================
        NORMAL PRODUCT ORDER
     ===================================================== */
 
-if (paymentTypeUpper !== "MEMBERSHIP") {
-
+    if (paymentTypeUpper !== "MEMBERSHIP") {
       /* -----------------------------------------------
          BUY NOW
       ------------------------------------------------ */
 
+      if (buyNow && productId) {
+        const selectedVariantId = Number(variantId);
+        const buyNowQuantity = Number(quantity ?? 1);
 
-if (buyNow && productId) {
-  const selectedVariantId = Number(variantId);
-  const buyNowQuantity = Number(quantity ?? 1);
+        if (!Number.isInteger(selectedVariantId) || selectedVariantId <= 0) {
+          return res.status(400).json({
+            success: false,
+            message: "A valid product variant is required",
+          });
+        }
 
-  if (!Number.isInteger(selectedVariantId) || selectedVariantId <= 0) {
-    return res.status(400).json({
-      success: false,
-      message: "A valid product variant is required",
-    });
-  }
+        if (!Number.isInteger(buyNowQuantity) || buyNowQuantity <= 0) {
+          return res.status(400).json({
+            success: false,
+            message: "Invalid product quantity",
+          });
+        }
 
-  if (!Number.isInteger(buyNowQuantity) || buyNowQuantity <= 0) {
-    return res.status(400).json({
-      success: false,
-      message: "Invalid product quantity",
-    });
-  }
-
-  const productResult = await pool.query(
-    `
+        const productResult = await pool.query(
+          `
     SELECT
       p.id,
       p.name,
@@ -354,49 +347,48 @@ if (buyNow && productId) {
       AND pv.is_active = 1
     LIMIT 1
     `,
-    [productId, selectedVariantId],
-  );
+          [productId, selectedVariantId],
+        );
 
-  if (productResult.rows.length === 0) {
-    return res.status(404).json({
-      success: false,
-      message: "Selected product variant not found or inactive",
-    });
-  }
+        if (productResult.rows.length === 0) {
+          return res.status(404).json({
+            success: false,
+            message: "Selected product variant not found or inactive",
+          });
+        }
 
-  const product = productResult.rows[0];
+        const product = productResult.rows[0];
 
-  if (Number(product.stock) < buyNowQuantity) {
-    return res.status(400).json({
-      success: false,
-      message: "Insufficient stock for the selected variant",
-    });
-  }
+        if (Number(product.stock) < buyNowQuantity) {
+          return res.status(400).json({
+            success: false,
+            message: "Insufficient stock for the selected variant",
+          });
+        }
 
-  cartItems = [
-    {
-      cart_id: null,
-      user_id: publicUserId,
-      item_id: Number(product.id),
-      product_id: Number(product.id),
-      variant_id: Number(product.variant_id),
-      variant_size: product.variant_size,
-      product_name: product.name,
-      price: Number(product.price),
-      weight: Number(product.weight || 0),
-      stock: Number(product.stock),
-      quantity: buyNowQuantity,
-      total_price: Number(product.price) * buyNowQuantity,
-    },
-  ];
-} else {
-  /* =================================================
+        cartItems = [
+          {
+            cart_id: null,
+            user_id: publicUserId,
+            item_id: Number(product.id),
+            product_id: Number(product.id),
+            variant_id: Number(product.variant_id),
+            variant_size: product.variant_size,
+            product_name: product.name,
+            price: Number(product.price),
+            weight: Number(product.weight || 0),
+            stock: Number(product.stock),
+            quantity: buyNowQuantity,
+            total_price: Number(product.price) * buyNowQuantity,
+          },
+        ];
+      } else {
+        /* =================================================
      NORMAL CART
   ================================================= */
 
-  cartItems = await Cart.getItems(publicUserId);
-}
-
+        cartItems = await Cart.getItems(publicUserId);
+      }
 
       if (!cartItems || cartItems.length === 0) {
         return res.status(400).json({
@@ -406,17 +398,17 @@ if (buyNow && productId) {
       }
 
       const invalidVariantItem = cartItems.find((item) => {
-  const id = Number(item.variant_id);
-  return !Number.isInteger(id) || id <= 0;
-});
+        const id = Number(item.variant_id);
+        return !Number.isInteger(id) || id <= 0;
+      });
 
-if (invalidVariantItem) {
-  return res.status(400).json({
-    success: false,
-    message:
-      "A valid variant is missing for one or more cart items. Please update your cart.",
-  });
-}
+      if (invalidVariantItem) {
+        return res.status(400).json({
+          success: false,
+          message:
+            "A valid variant is missing for one or more cart items. Please update your cart.",
+        });
+      }
 
       checkoutTotals = await calculateCheckoutTotals(publicUserId, cartItems);
       actualAmount = checkoutTotals.actualAmount;
@@ -533,13 +525,10 @@ if (invalidVariantItem) {
 
     console.log("Payable Amount:", payableAmount);
 
-
     /* =====================================================
        FREEZE CHECKOUT SNAPSHOT BEFORE RAZORPAY
     ===================================================== */
-const pendingCustomerReferralId =
-  getPendingReferral(publicUserId);
-
+    const pendingCustomerReferralId = getPendingReferral(publicUserId);
 
     const checkoutSnapshot = {
       version: 1,
@@ -547,43 +536,36 @@ const pendingCustomerReferralId =
       paymentType: paymentTypeUpper,
       referralCode: referralCode ?? null,
       customerReferralId:
-  (typeof customerReferralId === "string" &&
-    customerReferralId.trim()) ||
-  pendingCustomerReferralId ||
-  null,
-      addressId:
-        paymentTypeUpper === "MEMBERSHIP" ? null : address_id,
-buyNow: Boolean(buyNow),
-productId: buyNow ? Number(productId) : null,
-variantId: buyNow ? Number(variantId) : null,
-quantity: buyNow ? Number(quantity ?? 1) : null,
+        (typeof customerReferralId === "string" && customerReferralId.trim()) ||
+        pendingCustomerReferralId ||
+        null,
+      addressId: paymentTypeUpper === "MEMBERSHIP" ? null : address_id,
+      buyNow: Boolean(buyNow),
+      productId: buyNow ? Number(productId) : null,
+      variantId: buyNow ? Number(variantId) : null,
+      quantity: buyNow ? Number(quantity ?? 1) : null,
 
-cartItems: cartItems.map((item) => ({
-  cart_id: item.cart_id ?? null,
+      cartItems: cartItems.map((item) => ({
+        cart_id: item.cart_id ?? null,
 
-  // Parent product ID
-  item_id: Number(
-    item.item_id ?? item.product_id ?? item.id
-  ),
-  product_id: Number(
-    item.product_id ?? item.item_id ?? item.id
-  ),
+        // Parent product ID
+        item_id: Number(item.item_id ?? item.product_id ?? item.id),
+        product_id: Number(item.product_id ?? item.item_id ?? item.id),
 
-  // Selected variant details
-  variant_id: Number(item.variant_id),
-  variant_size: item.variant_size ?? null,
+        // Selected variant details
+        variant_id: Number(item.variant_id),
+        variant_size: item.variant_size ?? null,
 
-  product_name: item.product_name ?? item.name ?? null,
-  quantity: Number(item.quantity),
-  price: Number(item.price),
-  weight: Number(item.weight ?? 0),
-})),
+        product_name: item.product_name ?? item.name ?? null,
+        quantity: Number(item.quantity),
+        price: Number(item.price),
+        weight: Number(item.weight ?? 0),
+      })),
 
       checkoutTotals,
       membershipPlan: membershipPlanSnapshot,
 
-      membershipId:
-        checkoutTotals?.membershipBenefits?.membership?.id ?? null,
+      membershipId: checkoutTotals?.membershipBenefits?.membership?.id ?? null,
 
       coupon: couponDetails,
       couponDiscount: Number(couponDiscount || 0),
@@ -606,8 +588,7 @@ cartItems: cartItems.map((item) => ({
       status: "PENDING",
       payment_type: paymentTypeUpper,
       membership_plan_id: membershipPlanId || null,
-      membership_id:
-        checkoutTotals?.membershipBenefits?.membership?.id ?? null,
+      membership_id: checkoutTotals?.membershipBenefits?.membership?.id ?? null,
       fulfillment_data: {
         checkout_snapshot: checkoutSnapshot,
       },
@@ -619,9 +600,7 @@ cartItems: cartItems.map((item) => ({
        CREATE RAZORPAY ORDER
     ===================================================== */
 
-    const razorpayAmount = isRazorpayTestMode()
-      ? 1
-      : payableAmount;
+    const razorpayAmount = isRazorpayTestMode() ? 1 : payableAmount;
 
     const razorpayOrder =
       await razorpayService.createRazorpayOrder(razorpayAmount);
@@ -649,7 +628,6 @@ cartItems: cartItems.map((item) => ({
         razorpayAmount,
       },
     });
-
   } catch (err) {
     void logException(err);
     console.error("CREATE ORDER ERROR:", err);
@@ -696,7 +674,7 @@ const verifyPayment = async (req, res) => {
       couponCode,
     } = req.body;
 
-let verifiedReferralBonus = 0;
+    let verifiedReferralBonus = 0;
 
     /* =====================================================
        VERIFY SIGNATURE
@@ -805,156 +783,147 @@ let verifiedReferralBonus = 0;
         message: "Payment does not belong to the authenticated user",
       });
     }
-    
+
     /* =====================================================
    LOAD AND VALIDATE SAVED CHECKOUT SNAPSHOT
 ===================================================== */
 
-const paymentFulfillmentData =
-  typeof localPayment.fulfillment_data === "string"
-    ? JSON.parse(localPayment.fulfillment_data)
-    : (localPayment.fulfillment_data || {});
+    const paymentFulfillmentData =
+      typeof localPayment.fulfillment_data === "string"
+        ? JSON.parse(localPayment.fulfillment_data)
+        : localPayment.fulfillment_data || {};
 
-const savedCheckoutSnapshot =
-  paymentFulfillmentData.checkout_snapshot;
+    const savedCheckoutSnapshot = paymentFulfillmentData.checkout_snapshot;
 
-if (
-  !savedCheckoutSnapshot ||
-  String(savedCheckoutSnapshot.userId) !== String(localPayment.created_by) ||
-  String(savedCheckoutSnapshot.paymentType).toUpperCase() !==
-    String(localPayment.payment_type).toUpperCase()
-) {
-  return res.status(400).json({
-    success: false,
-    message: "Saved checkout snapshot is missing or invalid",
-  });
-}
+    if (
+      !savedCheckoutSnapshot ||
+      String(savedCheckoutSnapshot.userId) !==
+        String(localPayment.created_by) ||
+      String(savedCheckoutSnapshot.paymentType).toUpperCase() !==
+        String(localPayment.payment_type).toUpperCase()
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Saved checkout snapshot is missing or invalid",
+      });
+    }
 
-if (
-  savedCheckoutSnapshot.gatewayOrderId &&
-  String(savedCheckoutSnapshot.gatewayOrderId) !== String(razorpay_order_id)
-) {
-  return res.status(400).json({
-    success: false,
-    message: "Razorpay order ID does not match checkout snapshot",
-  });
-}
+    if (
+      savedCheckoutSnapshot.gatewayOrderId &&
+      String(savedCheckoutSnapshot.gatewayOrderId) !== String(razorpay_order_id)
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Razorpay order ID does not match checkout snapshot",
+      });
+    }
 
-/* =====================================================
+    /* =====================================================
    USE SAVED CHECKOUT SNAPSHOT AS SOURCE OF TRUTH
 ===================================================== */
 
-const snapshotPaymentType =
-  String(savedCheckoutSnapshot.paymentType || "").toUpperCase();
+    const snapshotPaymentType = String(
+      savedCheckoutSnapshot.paymentType || "",
+    ).toUpperCase();
 
-const snapshotAddressId = savedCheckoutSnapshot.addressId ?? null;
+    const snapshotAddressId = savedCheckoutSnapshot.addressId ?? null;
 
-const snapshotBuyNow = Boolean(savedCheckoutSnapshot.buyNow);
+    const snapshotBuyNow = Boolean(savedCheckoutSnapshot.buyNow);
 
-const snapshotProductId = savedCheckoutSnapshot.productId ?? null;
+    const snapshotProductId = savedCheckoutSnapshot.productId ?? null;
 
-const snapshotQuantity = Number(savedCheckoutSnapshot.quantity ?? 1);
+    const snapshotQuantity = Number(savedCheckoutSnapshot.quantity ?? 1);
 
-const snapshotReferralBonus = roundMoney(
-  Number(savedCheckoutSnapshot.referralBonus || 0)
-);
+    const snapshotReferralBonus = roundMoney(
+      Number(savedCheckoutSnapshot.referralBonus || 0),
+    );
 
-const snapshotReferralCode =
-  savedCheckoutSnapshot.referralCode ?? referralCode ?? null;
+    const snapshotReferralCode =
+      savedCheckoutSnapshot.referralCode ?? referralCode ?? null;
 
-const snapshotCustomerReferralId =
-  savedCheckoutSnapshot.customerReferralId ?? customerReferralId ?? null;
+    const snapshotCustomerReferralId =
+      savedCheckoutSnapshot.customerReferralId ?? customerReferralId ?? null;
 
-const snapshotCoupon =
-  savedCheckoutSnapshot.coupon ?? null;
+    const snapshotCoupon = savedCheckoutSnapshot.coupon ?? null;
 
-const snapshotCouponCode =
-  snapshotCoupon?.coupon_code ?? null;
+    const snapshotCouponCode = snapshotCoupon?.coupon_code ?? null;
 
-const snapshotCouponDiscount = roundMoney(
-  Number(savedCheckoutSnapshot.couponDiscount || 0)
-);
+    const snapshotCouponDiscount = roundMoney(
+      Number(savedCheckoutSnapshot.couponDiscount || 0),
+    );
 
-const snapshotCheckoutTotals =
-  savedCheckoutSnapshot.checkoutTotals ?? null;
+    const snapshotCheckoutTotals = savedCheckoutSnapshot.checkoutTotals ?? null;
 
-const snapshotCartItems = Array.isArray(savedCheckoutSnapshot.cartItems)
-  ? savedCheckoutSnapshot.cartItems.map((item) => ({
-      ...item,
-      item_id: item.item_id ?? item.product_id,
-    }))
-  : [];
+    const snapshotCartItems = Array.isArray(savedCheckoutSnapshot.cartItems)
+      ? savedCheckoutSnapshot.cartItems.map((item) => ({
+          ...item,
+          item_id: item.item_id ?? item.product_id,
+        }))
+      : [];
 
-const snapshotMembershipId =
-  savedCheckoutSnapshot.membershipId ??
-  localPayment.membership_id ??
-  null;
+    const snapshotMembershipId =
+      savedCheckoutSnapshot.membershipId ?? localPayment.membership_id ?? null;
 
-  /* =====================================================
+    /* =====================================================
    VALIDATE REFERRAL BONUS FROM SAVED SNAPSHOT
 ===================================================== */
 
-const snapshotReferralBonusAmount = Number(
-  savedCheckoutSnapshot.referralBonus ?? 0
-);
+    const snapshotReferralBonusAmount = Number(
+      savedCheckoutSnapshot.referralBonus ?? 0,
+    );
 
-if (
-  !Number.isFinite(snapshotReferralBonusAmount) ||
-  snapshotReferralBonusAmount < 0 ||
-  roundMoney(snapshotReferralBonusAmount) !==
-    snapshotReferralBonusAmount
-) {
-  return res.status(400).json({
-    success: false,
-    message: "Saved referral wallet amount is invalid",
-  });
-}
+    if (
+      !Number.isFinite(snapshotReferralBonusAmount) ||
+      snapshotReferralBonusAmount < 0 ||
+      roundMoney(snapshotReferralBonusAmount) !== snapshotReferralBonusAmount
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Saved referral wallet amount is invalid",
+      });
+    }
 
-verifiedReferralBonus = roundMoney(snapshotReferralBonusAmount);
+    verifiedReferralBonus = roundMoney(snapshotReferralBonusAmount);
 
-const MIN_REFERRAL_REDEMPTION = 100;
+    const MIN_REFERRAL_REDEMPTION = 100;
 
-if (
-  verifiedReferralBonus > 0 &&
-  verifiedReferralBonus < MIN_REFERRAL_REDEMPTION
-) {
-  return res.status(400).json({
-    success: false,
-    message: `Minimum referral wallet redemption is ₹${MIN_REFERRAL_REDEMPTION}`,
-  });
-}
+    if (
+      verifiedReferralBonus > 0 &&
+      verifiedReferralBonus < MIN_REFERRAL_REDEMPTION
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: `Minimum referral wallet redemption is ₹${MIN_REFERRAL_REDEMPTION}`,
+      });
+    }
 
-if (
-  snapshotPaymentType === "MEMBERSHIP" &&
-  verifiedReferralBonus > 0
-) {
-  return res.status(400).json({
-    success: false,
-    message: "Referral wallet cannot be used for membership",
-  });
-}
+    if (snapshotPaymentType === "MEMBERSHIP" && verifiedReferralBonus > 0) {
+      return res.status(400).json({
+        success: false,
+        message: "Referral wallet cannot be used for membership",
+      });
+    }
 
-
-
-  if (
-  String(localPayment.payment_type || "").toUpperCase() !==
-  String(savedCheckoutSnapshot.paymentType || "").toUpperCase()
-) {
-  return res.status(409).json({
-    success: false,
-    message: "Payment type does not match saved checkout snapshot",
-  });
-}
-if (
-  String(savedCheckoutSnapshot.paymentType).toUpperCase() === "MEMBERSHIP" &&
-  Number(localPayment.membership_plan_id) !==
-    Number(savedCheckoutSnapshot.membershipPlan?.id)
-) {
-  return res.status(409).json({
-    success: false,
-    message: "Membership plan does not match saved checkout snapshot",
-  });
-}
+    if (
+      String(localPayment.payment_type || "").toUpperCase() !==
+      String(savedCheckoutSnapshot.paymentType || "").toUpperCase()
+    ) {
+      return res.status(409).json({
+        success: false,
+        message: "Payment type does not match saved checkout snapshot",
+      });
+    }
+    if (
+      String(savedCheckoutSnapshot.paymentType).toUpperCase() ===
+        "MEMBERSHIP" &&
+      Number(localPayment.membership_plan_id) !==
+        Number(savedCheckoutSnapshot.membershipPlan?.id)
+    ) {
+      return res.status(409).json({
+        success: false,
+        message: "Membership plan does not match saved checkout snapshot",
+      });
+    }
 
     if (
       localPayment.payment_id &&
@@ -1149,41 +1118,39 @@ if (
                   ],
                 );
 
-            if (!referralUpdate.rows[0]) {
-  return res.status(409).json({
-    success: false,
-    message:
-      "Membership referral attribution changed; retry verification",
-  });
-}
-existingMembership.referral_code =
-  referralUpdate.rows[0].referral_code;
-
-            } else if (
-              recordedReferralId.toUpperCase() !==
-              String(validatedReferrerId).trim().toUpperCase()
-            ) {
-              return res.status(409).json({
-                success: false,
-                message:
-                  "A different referral is already recorded for this membership",
-              });
+                if (!referralUpdate.rows[0]) {
+                  return res.status(409).json({
+                    success: false,
+                    message:
+                      "Membership referral attribution changed; retry verification",
+                  });
+                }
+                existingMembership.referral_code =
+                  referralUpdate.rows[0].referral_code;
+              } else if (
+                recordedReferralId.toUpperCase() !==
+                String(validatedReferrerId).trim().toUpperCase()
+              ) {
+                return res.status(409).json({
+                  success: false,
+                  message:
+                    "A different referral is already recorded for this membership",
+                });
+              }
             }
           }
-        }
-    
-        await verificationLockClient.query("BEGIN");
-        membershipTransactionStarted = true;
 
-        const referralReward =
-          await creditCustomerReferralRewardForMembership({
-            membershipId: existingMembership.id,
-            client: verificationLockClient,
-          });
+          await verificationLockClient.query("BEGIN");
+          membershipTransactionStarted = true;
 
-const membershipPaymentUpdate =
-  await verificationLockClient.query(
-    `
+          const referralReward =
+            await creditCustomerReferralRewardForMembership({
+              membershipId: existingMembership.id,
+              client: verificationLockClient,
+            });
+
+          const membershipPaymentUpdate = await verificationLockClient.query(
+            `
     UPDATE payments
     SET
       fulfillment_status = 'COMPLETED',
@@ -1200,32 +1167,26 @@ const membershipPaymentUpdate =
       AND tnx_order_id = $4
     RETURNING *
     `,
-    [
-      existingMembership.id,
-      userId,
-      localPayment.id,
-      razorpay_order_id,
-    ],
-  );
+            [existingMembership.id, userId, localPayment.id, razorpay_order_id],
+          );
 
-if (!membershipPaymentUpdate.rows[0]) {
-  throw new Error("Failed to save membership payment fulfillment");
-}
+          if (!membershipPaymentUpdate.rows[0]) {
+            throw new Error("Failed to save membership payment fulfillment");
+          }
 
+          if (requestedCustomerReferralId && !referralReward) {
+            await verificationLockClient.query("ROLLBACK");
+            membershipTransactionStarted = false;
 
-        if (requestedCustomerReferralId && !referralReward) {
-          await verificationLockClient.query("ROLLBACK");
+            return res.status(409).json({
+              success: false,
+              message:
+                "The recorded customer referral is not eligible for a reward",
+            });
+          }
+
+          await verificationLockClient.query("COMMIT");
           membershipTransactionStarted = false;
-
-          return res.status(409).json({
-            success: false,
-            message:
-              "The recorded customer referral is not eligible for a reward",
-          });
-        }
-
-        await verificationLockClient.query("COMMIT");
-        membershipTransactionStarted = false;
 
           return res.json({
             success: true,
@@ -1295,9 +1256,9 @@ if (!membershipPaymentUpdate.rows[0]) {
         });
       }
 
-
       if (
-        String(localPayment.payment_type || paymentType || "").toUpperCase() !== "MEMBERSHIP" &&
+        String(localPayment.payment_type || paymentType || "").toUpperCase() !==
+          "MEMBERSHIP" &&
         snapshotCoupon
       ) {
         const savedCouponId = Number(snapshotCoupon.coupon_id);
@@ -1311,7 +1272,8 @@ if (!membershipPaymentUpdate.rows[0]) {
         ) {
           return res.status(409).json({
             success: false,
-            message: "Saved coupon details are invalid; payment requires reconciliation",
+            message:
+              "Saved coupon details are invalid; payment requires reconciliation",
             paymentId: localPayment.id,
           });
         }
@@ -1351,11 +1313,11 @@ if (!membershipPaymentUpdate.rows[0]) {
       } else if (Number(pendingOrder.coupon_discount || 0) > 0) {
         return res.status(409).json({
           success: false,
-          message: "Saved coupon details are missing; payment requires reconciliation",
+          message:
+            "Saved coupon details are missing; payment requires reconciliation",
           paymentId: localPayment.id,
         });
       }
-
 
       if (
         (Number(pendingOrder.membership_discount || 0) > 0 ||
@@ -1475,9 +1437,8 @@ if (!membershipPaymentUpdate.rows[0]) {
           throw new Error("Captured payment recovery update failed");
         }
 
-const recoveryFulfillmentUpdate =
-  await verificationLockClient.query(
-    `
+        const recoveryFulfillmentUpdate = await verificationLockClient.query(
+          `
     UPDATE payments
     SET
       fulfillment_status = 'COMPLETED',
@@ -1494,20 +1455,17 @@ const recoveryFulfillmentUpdate =
       AND tnx_order_id = $4
     RETURNING *
     `,
-    [
-      orderUpdate.rows[0].order_id,
-      userId,
-      localPayment.id,
-      razorpay_order_id,
-    ],
-  );
+          [
+            orderUpdate.rows[0].order_id,
+            userId,
+            localPayment.id,
+            razorpay_order_id,
+          ],
+        );
 
-if (!recoveryFulfillmentUpdate.rows[0]) {
-  throw new Error("Failed to complete recovered payment fulfillment");
-}
-
-
-
+        if (!recoveryFulfillmentUpdate.rows[0]) {
+          throw new Error("Failed to complete recovered payment fulfillment");
+        }
 
         await verificationLockClient.query("COMMIT");
         return res.json({
@@ -1601,74 +1559,66 @@ if (!recoveryFulfillmentUpdate.rows[0]) {
       }
     };
 
-await updateLocalPayment("PAID");
+    await updateLocalPayment("PAID");
 
-
-/* =====================================================
+    /* =====================================================
    MEMBERSHIP BENEFITS / SAVED CHECKOUT SNAPSHOT
 ===================================================== */
 
-let membershipBenefits = null;
-let checkoutTotals = null;
-let checkoutItems = [];
+    let membershipBenefits = null;
+    let checkoutTotals = null;
+    let checkoutItems = [];
 
-const persistedMembershipId =
-  localPayment.membership_id == null
-    ? null
-    : Number(localPayment.membership_id);
+    const persistedMembershipId =
+      localPayment.membership_id == null
+        ? null
+        : Number(localPayment.membership_id);
 
-if (snapshotPaymentType !== "MEMBERSHIP") {
-  // Use the cart items and totals saved BEFORE Razorpay payment.
-  checkoutItems = snapshotCartItems;
+    if (snapshotPaymentType !== "MEMBERSHIP") {
+      // Use the cart items and totals saved BEFORE Razorpay payment.
+      checkoutItems = snapshotCartItems;
 
-  checkoutTotals = snapshotCheckoutTotals;
+      checkoutTotals = snapshotCheckoutTotals;
 
-  if (!checkoutItems.length || !checkoutTotals) {
-    throw new Error(
-      "Captured payment has no valid saved checkout snapshot"
-    );
-  }
-
-  // Restore coupon details from the saved snapshot.
-  verifiedCoupon = snapshotCoupon
-    ? {
-        coupon_id: snapshotCoupon.coupon_id,
-        coupon_code: snapshotCoupon.coupon_code,
-        coupon_percentage: snapshotCoupon.coupon_percentage,
+      if (!checkoutItems.length || !checkoutTotals) {
+        throw new Error(
+          "Captured payment has no valid saved checkout snapshot",
+        );
       }
-    : null;
 
-  verifiedCouponDiscount = snapshotCouponDiscount;
+      // Restore coupon details from the saved snapshot.
+      verifiedCoupon = snapshotCoupon
+        ? {
+            coupon_id: snapshotCoupon.coupon_id,
+            coupon_code: snapshotCoupon.coupon_code,
+            coupon_percentage: snapshotCoupon.coupon_percentage,
+          }
+        : null;
 
-  // Verify the saved amounts match the payment record.
-  const expectedPayable = roundMoney(
-    Number(localPayment.payable_amount)
-  );
+      verifiedCouponDiscount = snapshotCouponDiscount;
 
-  const expectedActual = roundMoney(
-    Number(localPayment.actual_amount)
-  );
+      // Verify the saved amounts match the payment record.
+      const expectedPayable = roundMoney(Number(localPayment.payable_amount));
 
-  const snapshotPayable = roundMoney(
-    Number(checkoutTotals.payableAmount) -
-      verifiedReferralBonus
-  );
+      const expectedActual = roundMoney(Number(localPayment.actual_amount));
 
-  const snapshotActual = roundMoney(
-    Number(checkoutTotals.actualAmount)
-  );
+      const snapshotPayable = roundMoney(
+        Number(checkoutTotals.payableAmount) - verifiedReferralBonus,
+      );
 
-  if (
-    !Number.isFinite(expectedPayable) ||
-    !Number.isFinite(expectedActual) ||
-    expectedPayable !== snapshotPayable ||
-    expectedActual !== snapshotActual
-  ) {
-    throw new Error(
-      "Saved checkout snapshot amounts do not match captured payment"
-    );
-  }
-}
+      const snapshotActual = roundMoney(Number(checkoutTotals.actualAmount));
+
+      if (
+        !Number.isFinite(expectedPayable) ||
+        !Number.isFinite(expectedActual) ||
+        expectedPayable !== snapshotPayable ||
+        expectedActual !== snapshotActual
+      ) {
+        throw new Error(
+          "Saved checkout snapshot amounts do not match captured payment",
+        );
+      }
+    }
     /* =====================================================
    MEMBERSHIP PAYMENT
 ===================================================== */
@@ -1684,9 +1634,9 @@ if (snapshotPaymentType !== "MEMBERSHIP") {
         WHERE id = $1
       `,
         [
-  savedCheckoutSnapshot.membershipPlan?.id ||
-  localPayment.membership_plan_id
-],
+          savedCheckoutSnapshot.membershipPlan?.id ||
+            localPayment.membership_plan_id,
+        ],
       );
 
       const plan = planResult.rows[0];
@@ -1698,20 +1648,20 @@ if (snapshotPaymentType !== "MEMBERSHIP") {
         });
       }
 
-const savedPlanPrice = Number(
-  savedCheckoutSnapshot.membershipPlan?.plan_price
-);
+      const savedPlanPrice = Number(
+        savedCheckoutSnapshot.membershipPlan?.plan_price,
+      );
 
-if (
-  !Number.isFinite(savedPlanPrice) ||
-  savedPlanPrice <= 0 ||
-  roundMoney(savedPlanPrice) !==
-    roundMoney(Number(localPayment.actual_amount))
-) {
-  throw new Error(
-    "Saved membership plan price does not match payment record"
-  );
-}
+      if (
+        !Number.isFinite(savedPlanPrice) ||
+        savedPlanPrice <= 0 ||
+        roundMoney(savedPlanPrice) !==
+          roundMoney(Number(localPayment.actual_amount))
+      ) {
+        throw new Error(
+          "Saved membership plan price does not match payment record",
+        );
+      }
 
       const expiryDate = new Date();
 
@@ -1827,15 +1777,14 @@ if (
       let validatedReferralCode = null;
       let validatedCustomerReferralId = null;
 
-const cleanReferralInput =
-  (typeof snapshotReferralCode === "string" &&
-    snapshotReferralCode.trim()) ||
-  (typeof snapshotCustomerReferralId === "string" &&
-    snapshotCustomerReferralId.trim()) ||
-  (typeof referralCode === "string" && referralCode.trim()) ||
-  (typeof customerReferralId === "string" &&
-    customerReferralId.trim()) ||
-  "";
+      const cleanReferralInput =
+        (typeof snapshotReferralCode === "string" &&
+          snapshotReferralCode.trim()) ||
+        (typeof snapshotCustomerReferralId === "string" &&
+          snapshotCustomerReferralId.trim()) ||
+        (typeof referralCode === "string" && referralCode.trim()) ||
+        (typeof customerReferralId === "string" && customerReferralId.trim()) ||
+        "";
 
       if (cleanReferralInput !== "") {
         const referralResult = await pool.query(
@@ -1947,14 +1896,12 @@ const cleanReferralInput =
 
         paymentId: payment.id,
 
-walletBalance:
-  savedCheckoutSnapshot.membershipPlan.wallet_bonus,
+        walletBalance: savedCheckoutSnapshot.membershipPlan.wallet_bonus,
 
-discountPercent:
-  savedCheckoutSnapshot.membershipPlan.discount_percentage,
+        discountPercent:
+          savedCheckoutSnapshot.membershipPlan.discount_percentage,
 
-monthlyClaim:
-  savedCheckoutSnapshot.membershipPlan.monthly_claim,
+        monthlyClaim: savedCheckoutSnapshot.membershipPlan.monthly_claim,
 
         expiryDate,
 
@@ -2177,23 +2124,17 @@ monthlyClaim:
       if (validatedCustomerReferralId) {
         const referralReward = await creditCustomerReferralRewardForMembership({
           membershipId: membership.id,
+          client: verificationLockClient,
         });
-if (validatedCustomerReferralId) {
-  const referralReward =
-    await creditCustomerReferralRewardForMembership({
-      membershipId: membership.id,
-      client: verificationLockClient,
-    });
 
-  if (referralReward) {
-    console.log(
-      `CUSTOMER REFERRAL REWARD: ₹${referralReward.rewardAmount} credited to ${validatedCustomerReferralId}`,
-    );
-  }
-}
-const membershipFulfillmentUpdate =
-  await verificationLockClient.query(
-    `
+        if (referralReward) {
+          console.log(
+            `CUSTOMER REFERRAL REWARD: ₹${referralReward.rewardAmount} credited to ${validatedCustomerReferralId}`,
+          );
+        }
+      }
+      const membershipFulfillmentUpdate = await verificationLockClient.query(
+        `
     UPDATE payments
     SET
       fulfillment_status = 'COMPLETED',
@@ -2210,25 +2151,18 @@ const membershipFulfillmentUpdate =
       AND tnx_order_id = $4
     RETURNING id
     `,
-    [
-      membership.id,
-      userId,
-      localPayment.id,
-      razorpay_order_id,
-    ],
-  );
+        [membership.id, userId, localPayment.id, razorpay_order_id],
+      );
 
-if (!membershipFulfillmentUpdate.rows[0]) {
-  throw new Error("Failed to complete membership payment fulfillment");
-}
+      if (!membershipFulfillmentUpdate.rows[0]) {
+        throw new Error("Failed to complete membership payment fulfillment");
+      }
 
+      await updateLocalPayment("PAID", verificationLockClient);
 
-
-await updateLocalPayment("PAID", verificationLockClient);
-
-await verificationLockClient.query("COMMIT");
-membershipTransactionStarted = false;
-await createPaymentSuccessNotification();
+      await verificationLockClient.query("COMMIT");
+      membershipTransactionStarted = false;
+      await createPaymentSuccessNotification();
 
       console.log("===== MEMBERSHIP WALLET BENEFITS =====");
 
@@ -2401,12 +2335,12 @@ await createPaymentSuccessNotification();
       /* ===================================================
          VALIDATE ADDRESS
       =================================================== */
-if (!snapshotAddressId) {
-  return res.status(400).json({
-    success: false,
-    message: "Saved delivery address is missing",
-  });
-}
+      if (!snapshotAddressId) {
+        return res.status(400).json({
+          success: false,
+          message: "Saved delivery address is missing",
+        });
+      }
 
       const addressResult = await pool.query(
         `
@@ -2430,101 +2364,97 @@ if (!snapshotAddressId) {
 
       console.log("SELECTED ADDRESS:", selectedAddress);
 
-
-      
-
       /* ===================================================
          BUY NOW ORDER
       =================================================== */
-let createdOrderDbId = null;
-let createdOrderId = null;
+      let createdOrderDbId = null;
+      let createdOrderId = null;
 
-try {
-  await verificationLockClient.query("BEGIN");
+      try {
+        await verificationLockClient.query("BEGIN");
 
+        if (snapshotBuyNow && snapshotProductId) {
+          const buyNowQuantity = snapshotQuantity;
 
-      if (snapshotBuyNow && snapshotProductId) {
-        const buyNowQuantity = snapshotQuantity;
+          console.log("===== BUY NOW ORDER =====");
 
-        console.log("===== BUY NOW ORDER =====");
+          console.log({
+            userId,
+            productId,
+            quantity: buyNowQuantity,
+            address_id,
+          });
 
-        console.log({
-          userId,
-          productId,
-          quantity: buyNowQuantity,
-          address_id,
-        });
-
-createdOrder = await Order.createBuyNowOrder(
-  userId,
-  snapshotAddressId,
-  snapshotProductId,
-  snapshotQuantity,
-  savedCheckoutSnapshot,
-  verificationLockClient,
-  "PAID"
-);
-      } else {
-        /* =================================================
+          createdOrder = await Order.createBuyNowOrder(
+            userId,
+            snapshotAddressId,
+            snapshotProductId,
+            snapshotQuantity,
+            savedCheckoutSnapshot,
+            verificationLockClient,
+            "PAID",
+          );
+        } else {
+          /* =================================================
            NORMAL CART ORDER
         ================================================= */
 
-        console.log("===== CART ORDER =====");
+          console.log("===== CART ORDER =====");
 
-createdOrder = await Order.createOrder(
-  userId,
-  snapshotAddressId,
-  false,
-  null,
-  1,
-  savedCheckoutSnapshot,
-  verificationLockClient,
-  "PAID"
-);
-      }
+          createdOrder = await Order.createOrder(
+            userId,
+            snapshotAddressId,
+            false,
+            null,
+            1,
+            savedCheckoutSnapshot,
+            verificationLockClient,
+            "PAID",
+          );
+        }
 
-if (!createdOrder) {
-  throw new Error("Failed to create order");
-}
+        if (!createdOrder) {
+          throw new Error("Failed to create order");
+        }
 
-      console.log("ORDER CREATED:", createdOrder);
+        console.log("ORDER CREATED:", createdOrder);
 
-      /* ===================================================
+        /* ===================================================
          ORDER ID
       =================================================== */
 
-      createdOrderDbId = createdOrder.id;
-      createdOrderId = createdOrder.order_id;
+        createdOrderDbId = createdOrder.id;
+        createdOrderId = createdOrder.order_id;
 
-if (!createdOrderDbId || !createdOrderId) {
-  throw new Error("Order created but order ID was not returned");
-}
+        if (!createdOrderDbId || !createdOrderId) {
+          throw new Error("Order created but order ID was not returned");
+        }
 
-      /* ===================================================
+        /* ===================================================
          SAVE ORDER BREAKDOWN
       =================================================== */
 
-      const actualAmount = checkoutTotals.actualAmount;
-      const membershipDiscount = checkoutTotals.membershipDiscount;
-      const walletClaim = checkoutTotals.walletClaim;
-      const deliveryCharge = checkoutTotals.deliveryCharge;
-      const payableAmount = checkoutTotals.payableAmount;
+        const actualAmount = checkoutTotals.actualAmount;
+        const membershipDiscount = checkoutTotals.membershipDiscount;
+        const walletClaim = checkoutTotals.walletClaim;
+        const deliveryCharge = checkoutTotals.deliveryCharge;
+        const payableAmount = checkoutTotals.payableAmount;
 
-      console.log("===== FINAL ORDER BREAKDOWN =====");
+        console.log("===== FINAL ORDER BREAKDOWN =====");
 
-      console.log({
-        orderId: createdOrderId,
+        console.log({
+          orderId: createdOrderId,
 
-        actualAmount,
+          actualAmount,
 
-        membershipDiscount,
+          membershipDiscount,
 
-        walletClaim,
+          walletClaim,
 
-        deliveryCharge,
+          deliveryCharge,
 
-        payableAmount,
-      });
+          payableAmount,
+        });
 
         if (
           Number(createdOrder.membership_id || 0) !==
@@ -2536,7 +2466,7 @@ if (!createdOrderDbId || !createdOrderId) {
         }
 
         if (persistedMembershipId !== null) {
-         const litresUsed = calculateSnapshotOrderLitres(snapshotCartItems);
+          const litresUsed = calculateSnapshotOrderLitres(snapshotCartItems);
 
           await Membership.updateMembershipUsage({
             userId,
@@ -2588,11 +2518,9 @@ if (!createdOrderDbId || !createdOrderId) {
           ],
         );
 
-          if (!updatedOrderResult.rows[0]) {
-  throw new Error("Failed to mark created order as PAID");
-}
-
-
+        if (!updatedOrderResult.rows[0]) {
+          throw new Error("Failed to mark created order as PAID");
+        }
 
         if (verifiedCoupon && payment) {
           const couponUserResult = await verificationLockClient.query(
@@ -2635,8 +2563,8 @@ if (!createdOrderDbId || !createdOrderId) {
           });
         }
 
-const updatedPaymentResult = await verificationLockClient.query(
-  `
+        const updatedPaymentResult = await verificationLockClient.query(
+          `
   UPDATE payments
   SET
    order_id = $1::varchar,
@@ -2657,15 +2585,15 @@ const updatedPaymentResult = await verificationLockClient.query(
     AND created_by = $6
   RETURNING *
   `,
-  [
-    createdOrder.order_id,
-    paymentId,
-    method,
-    upiTransactionId,
-    localPayment.id,
-    userId,
-  ],
-);
+          [
+            createdOrder.order_id,
+            paymentId,
+            method,
+            upiTransactionId,
+            localPayment.id,
+            userId,
+          ],
+        );
 
         if (!updatedPaymentResult.rows[0]) {
           const currentPaymentCheck = await verificationLockClient.query(
@@ -2845,16 +2773,16 @@ const updatedPaymentResult = await verificationLockClient.query(
         orderId: createdOrderId,
 
         membershipBenefits,
-        
-actualAmount: Number(createdOrder.actual_amount),
 
-membershipDiscount: Number(createdOrder.membership_discount),
+        actualAmount: Number(createdOrder.actual_amount),
 
-walletClaim: Number(createdOrder.wallet_claim),
+        membershipDiscount: Number(createdOrder.membership_discount),
 
-deliveryCharge: Number(createdOrder.delivery_charge),
+        walletClaim: Number(createdOrder.wallet_claim),
 
-payableAmount: Number(createdOrder.payable_amount),
+        deliveryCharge: Number(createdOrder.delivery_charge),
+
+        payableAmount: Number(createdOrder.payable_amount),
 
         message: "Payment verified and order created successfully.",
       });
@@ -3035,7 +2963,8 @@ const getPayments = async (req, res) => {
 
 const checkoutSummary = async (req, res) => {
   try {
-    const { user_id, buyNow, productId, quantity, variantId,couponCode } = req.body;
+    const { user_id, buyNow, productId, quantity, variantId, couponCode } =
+      req.body;
 
     const publicUserId = user_id;
 
@@ -3056,27 +2985,26 @@ const checkoutSummary = async (req, res) => {
        BUY NOW
     ===================================================== */
 
+    if (buyNow && productId) {
+      const selectedVariantId = Number(variantId);
+      const buyNowQuantity = Number(quantity ?? 1);
 
-if (buyNow && productId) {
-  const selectedVariantId = Number(variantId);
-  const buyNowQuantity = Number(quantity ?? 1);
+      if (!Number.isInteger(selectedVariantId) || selectedVariantId <= 0) {
+        return res.status(400).json({
+          success: false,
+          message: "A valid product variant is required",
+        });
+      }
 
-  if (!Number.isInteger(selectedVariantId) || selectedVariantId <= 0) {
-    return res.status(400).json({
-      success: false,
-      message: "A valid product variant is required",
-    });
-  }
+      if (!Number.isInteger(buyNowQuantity) || buyNowQuantity <= 0) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid product quantity",
+        });
+      }
 
-  if (!Number.isInteger(buyNowQuantity) || buyNowQuantity <= 0) {
-    return res.status(400).json({
-      success: false,
-      message: "Invalid product quantity",
-    });
-  }
-
-  const productResult = await pool.query(
-    `
+      const productResult = await pool.query(
+        `
     SELECT
       p.id,
       p.name,
@@ -3094,49 +3022,48 @@ if (buyNow && productId) {
       AND pv.is_active = 1
     LIMIT 1
     `,
-    [productId, selectedVariantId],
-  );
+        [productId, selectedVariantId],
+      );
 
-  if (productResult.rows.length === 0) {
-    return res.status(404).json({
-      success: false,
-      message: "Selected product variant not found or inactive",
-    });
-  }
+      if (productResult.rows.length === 0) {
+        return res.status(404).json({
+          success: false,
+          message: "Selected product variant not found or inactive",
+        });
+      }
 
-  const product = productResult.rows[0];
+      const product = productResult.rows[0];
 
-  if (Number(product.stock) < buyNowQuantity) {
-    return res.status(400).json({
-      success: false,
-      message: "Insufficient stock for the selected variant",
-    });
-  }
+      if (Number(product.stock) < buyNowQuantity) {
+        return res.status(400).json({
+          success: false,
+          message: "Insufficient stock for the selected variant",
+        });
+      }
 
-  cartItems = [
-    {
-      cart_id: null,
-      user_id: publicUserId,
-      item_id: Number(product.id),
-      product_id: Number(product.id),
-      variant_id: Number(product.variant_id),
-      variant_size: product.variant_size,
-      product_name: product.name,
-      price: Number(product.price),
-      weight: Number(product.weight || 0),
-      stock: Number(product.stock),
-      quantity: buyNowQuantity,
-      total_price: Number(product.price) * buyNowQuantity,
-    },
-  ];
-} else {
-  /* =================================================
+      cartItems = [
+        {
+          cart_id: null,
+          user_id: publicUserId,
+          item_id: Number(product.id),
+          product_id: Number(product.id),
+          variant_id: Number(product.variant_id),
+          variant_size: product.variant_size,
+          product_name: product.name,
+          price: Number(product.price),
+          weight: Number(product.weight || 0),
+          stock: Number(product.stock),
+          quantity: buyNowQuantity,
+          total_price: Number(product.price) * buyNowQuantity,
+        },
+      ];
+    } else {
+      /* =================================================
      NORMAL CART
   ================================================= */
 
-  cartItems = await Cart.getItems(publicUserId);
-}
-
+      cartItems = await Cart.getItems(publicUserId);
+    }
 
     /* =====================================================
        EMPTY CART
@@ -3306,10 +3233,7 @@ const razorpayWebhook = async (req, res) => {
     const signature = req.get("x-razorpay-signature");
 
     // Verify Razorpay webhook signature using the raw request body.
-    const isValid = razorpayService.verifyWebhookSignature(
-      req.body,
-      signature,
-    );
+    const isValid = razorpayService.verifyWebhookSignature(req.body, signature);
 
     if (!isValid) {
       return res.status(400).json({
@@ -3379,15 +3303,13 @@ const razorpayWebhook = async (req, res) => {
       membershipPlanId:
         snapshot.membershipPlan?.id ?? localPayment.membership_plan_id,
       address_id: snapshot.addressId ?? null,
-buyNow: Boolean(snapshot.buyNow),
-productId: snapshot.productId ?? null,
+      buyNow: Boolean(snapshot.buyNow),
+      productId: snapshot.productId ?? null,
 
-variantId:
-  snapshot.variantId ??
-  snapshot.cartItems?.[0]?.variant_id ??
-  null,
+      variantId:
+        snapshot.variantId ?? snapshot.cartItems?.[0]?.variant_id ?? null,
 
-quantity: snapshot.quantity ?? 1,
+      quantity: snapshot.quantity ?? 1,
       referralCode: snapshot.referralCode ?? null,
       customerReferralId: snapshot.customerReferralId ?? null,
       couponCode: snapshot.coupon?.coupon_code ?? null,

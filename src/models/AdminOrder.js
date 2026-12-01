@@ -223,9 +223,9 @@ const pool = require("../../db");
 /* --------------------------------
    GET ALL ADMIN ORDERS
 -------------------------------- */
-
-const getAdminOrders = async () => {
-  const result = await pool.query(`
+const getAdminOrders = async (loggedInUserId) => {
+  const result = await pool.query(
+    `
     SELECT
       o.id,
       o.order_id,
@@ -257,6 +257,8 @@ const getAdminOrders = async () => {
       o.warehouse_id,
       o.hubcode,
       o.status,
+      o.admin_verified,
+o.admin_accepted,
       o.payment_status,
       o.tracking_number,
       o.courier_name,
@@ -317,6 +319,8 @@ const getAdminOrders = async () => {
         json_build_object(
           'product_id', oi.item_id,
           'product_name', p.name,
+          'variant_id', pv.id,
+          'variant_size', pv.size,
           'quantity', oi.quantity,
           'unit_price', oi.unit_price,
           'price', oi.unit_price,
@@ -327,12 +331,83 @@ const getAdminOrders = async () => {
       FROM unnest(o.item_id, o.quantity, o.unit_price)
         WITH ORDINALITY
         AS oi(item_id, quantity, unit_price, item_position)
+      LEFT JOIN public.product_variants pv
+        ON pv.id = oi.item_id
       LEFT JOIN public.lkp_products p
-        ON p.id = oi.item_id
+        ON p.id = pv.product_id
     ) items ON TRUE
 
+    -- HUB BASED ORDER VISIBILITY
+WHERE EXISTS (
+    SELECT 1
+    FROM public.user_login logged_user
+
+    LEFT JOIN public.user_info logged_info
+        ON logged_info.user_id = logged_user.user_id
+
+    WHERE logged_user.user_id = $1::varchar
+      AND logged_user.is_active = 1
+
+      AND (
+          -- VENDOR ORDERS
+          (
+              logged_user.role = 3
+              AND logged_info.hubid IS NOT NULL
+              AND logged_info.hubid = o.hubcode
+              AND o.hubcode <> 'HUB001'
+
+              AND UPPER(
+                  REPLACE(
+                      REPLACE(
+                          TRIM(COALESCE(o.delivery_method, '')),
+                          ' ', '_'
+                      ),
+                      '-', '_'
+                  )
+              ) NOT IN ('MANAGANUGA', 'MANA_GANUGA')
+          )
+
+          OR
+
+          -- SUPER ADMIN / ADMIN ORDERS
+          (
+              logged_user.role IN (1, 2)
+
+              AND (
+              o.hubcode = 'HUB001'
+
+OR
+                  UPPER(
+                      REPLACE(
+                          REPLACE(
+                              TRIM(COALESCE(o.delivery_method, '')),
+                              ' ', '_'
+                          ),
+                          '-', '_'
+                      )
+                  ) IN ('MANAGANUGA', 'MANA_GANUGA')
+
+                  OR
+
+                  NOT EXISTS (
+                      SELECT 1
+                      FROM public.user_info vendor_info
+
+                      JOIN public.user_login vendor_login
+                          ON vendor_login.user_id = vendor_info.user_id
+
+                      WHERE vendor_login.role = 3
+                        AND vendor_login.is_active = 1
+                        AND vendor_info.hubid = o.hubcode
+                  )
+              )
+          )
+      )
+)
     ORDER BY o.id DESC
-  `);
+  `,
+    [loggedInUserId],
+  );
 
   return result.rows;
 };
@@ -429,7 +504,9 @@ const getAdminOrderById = async (id) => {
     `
     SELECT
       oi.item_position::integer AS id,
-      oi.item_id AS product_id,
+      pv.product_id,
+      pv.id AS variant_id,
+      pv.size AS variant_size,
       p.name AS product_name,
       oi.quantity,
       oi.unit_price,
@@ -439,8 +516,11 @@ const getAdminOrderById = async (id) => {
     CROSS JOIN LATERAL
       unnest(o.item_id, o.quantity, o.unit_price)
       WITH ORDINALITY AS oi(item_id, quantity, unit_price, item_position)
-    JOIN public.lkp_products p
-      ON p.id = oi.item_id
+   LEFT JOIN public.product_variants pv
+    ON pv.id = oi.item_id
+
+  LEFT JOIN public.lkp_products p
+    ON p.id = pv.product_id
 
     WHERE o.id = $1::integer
 
@@ -455,85 +535,6 @@ const getAdminOrderById = async (id) => {
     items: itemsResult.rows,
   };
 };
-
-// const getAdminOrderById = async (id) => {
-//   const orderResult = await pool.query(
-//     `
-//     SELECT
-//       o.*,
-
-//       COALESCE(
-//         NULLIF(
-//           TRIM(
-//             CONCAT(
-//               COALESCE(ui.first_name, ''),
-//               ' ',
-//               COALESCE(ui.last_name, '')
-//             )
-//           ),
-//           ''
-//         ),
-//         ul.username
-//       ) AS customer_name,
-
-//       ul.mobile_no AS customer_phone,
-//       ui.email AS customer_email,
-//       ui.address,
-//       ui.city,
-//       ui.state,
-//       ui.pincode
-
-//     FROM orders o
-
-//     LEFT JOIN user_login ul
-//       ON o.user_id = ul.user_id
-
-//     LEFT JOIN user_info ui
-//       ON o.user_id = ui.user_id
-
-//     WHERE o.id = $1::integer
-//     `,
-//     [Number(id)],
-//   );
-
-//   if (orderResult.rowCount === 0) {
-//     return null;
-//   }
-
-//   const order = orderResult.rows[0];
-
-//   // --------------------------------
-//   // GET ORDER ITEMS
-//   // --------------------------------
-
-//   const itemsResult = await pool.query(
-//     `
-//     SELECT
-//       item.item_index AS id,
-//       item.item_id AS product_id,
-//       p.name AS product_name,
-//       item.quantity,
-//       item.unit_price,
-//       (item.quantity * item.unit_price) AS subtotal
-
-//     FROM orders o
-//     CROSS JOIN LATERAL unnest(o.item_id, o.quantity, o.unit_price)
-//       WITH ORDINALITY AS item(item_id, quantity, unit_price, item_index)
-//     JOIN public.lkp_products p
-//       ON p.id = item.item_id
-
-//     WHERE o.id = $1::integer
-
-//     ORDER BY item.item_index
-//     `,
-//     [Number(id)],
-//   );
-
-//   return {
-//     ...order,
-//     items: itemsResult.rows,
-//   };
-// };
 
 /* --------------------------------
    UPDATE ADMIN ORDER
@@ -599,20 +600,21 @@ const deleteAllAdminOrders = async () => {
 /* --------------------------------
    VERIFY / ACCEPT ADMIN ORDER
 -------------------------------- */
-
 // const verifyAdminOrder = async (
 //   id,
 //   { status = "PROCESSING", delivery_method },
 // ) => {
 //   const result = await pool.query(
 //     `
-//     UPDATE orders
+//     UPDATE public.orders
 //     SET
 //       status = $1,
-//        admin_verified = TRUE,
-//        admin_accepted = TRUE,
+//       admin_verified = TRUE,
+//       admin_accepted = TRUE,
 //       delivery_method = $2
 //     WHERE id = $3::integer
+//       AND COALESCE(admin_verified, FALSE) = FALSE
+//       AND tracking_number IS NULL
 //     RETURNING *
 //     `,
 //     [status, delivery_method, Number(id)],
@@ -620,10 +622,15 @@ const deleteAllAdminOrders = async () => {
 
 //   return result.rows[0] || null;
 // };
-
 const verifyAdminOrder = async (
   id,
-  { status = "PROCESSING", delivery_method },
+  {
+    status = "PROCESSING",
+    delivery_method,
+    tracking_number = null,
+    courier_name = null,
+    hubcode = null,
+  },
 ) => {
   const result = await pool.query(
     `
@@ -632,18 +639,34 @@ const verifyAdminOrder = async (
       status = $1,
       admin_verified = TRUE,
       admin_accepted = TRUE,
-      delivery_method = $2
-    WHERE id = $3::integer
-      AND COALESCE(admin_verified, FALSE) = FALSE
-      AND tracking_number IS NULL
+      delivery_method = $2,
+      tracking_number = COALESCE($4, tracking_number),
+      courier_name = COALESCE($5, courier_name),
+      hubcode = COALESCE($6, hubcode)
+
+   WHERE id = $3::integer
+  AND COALESCE(admin_verified, FALSE) = FALSE
+  AND COALESCE(admin_accepted, FALSE) = FALSE
+  AND tracking_number IS NULL
+  AND UPPER(TRIM(COALESCE(status, ''))) IN (
+    'PLACED',
+    'PENDING'
+  )
+
     RETURNING *
     `,
-    [status, delivery_method, Number(id)],
+    [
+      status,
+      delivery_method,
+      Number(id),
+      tracking_number,
+      courier_name,
+      hubcode,
+    ],
   );
 
   return result.rows[0] || null;
 };
-
 /* --------------------------------
    UPDATE SHIPMENT DETAILS
 -------------------------------- */
@@ -688,6 +711,62 @@ const updateShiprocketCancellation = async (id) => {
     RETURNING id, status, delivery_method
     `,
     [Number(id)],
+  );
+
+  return result.rows[0] || null;
+};
+/* --------------------------------
+   SYNC ACTUAL SHIPROCKET STATUS
+-------------------------------- */
+
+const updateShiprocketOrderStatus = async (
+  id,
+  awb,
+  shiprocketStatus,
+  previousStatus,
+) => {
+  if (typeof shiprocketStatus !== "string") {
+    return null;
+  }
+
+  const actualStatus = shiprocketStatus.trim();
+
+  if (!actualStatus || !String(awb || "").trim()) {
+    return null;
+  }
+
+  const result = await pool.query(
+    `
+    UPDATE public.orders
+    SET status = $1
+
+    WHERE id = $2::integer
+
+      AND UPPER(
+        REPLACE(
+          REPLACE(
+            TRIM(COALESCE(delivery_method, '')),
+            ' ',
+            '_'
+          ),
+          '-',
+          '_'
+        )
+      ) IN ('MANAGANUGA', 'MANA_GANUGA')
+
+      AND admin_verified = TRUE
+      AND admin_accepted = TRUE
+
+      AND TRIM(tracking_number) = $3
+
+      AND status IS NOT DISTINCT FROM $4::varchar
+
+      AND UPPER(TRIM(COALESCE(status, ''))) <> 'REFUNDED'
+
+    RETURNING id, order_id, status,
+              delivery_method, tracking_number
+    `,
+    [actualStatus, Number(id), String(awb).trim(), previousStatus ?? null],
   );
 
   return result.rows[0] || null;
@@ -1098,7 +1177,7 @@ const saveOrderPackages = async (orderId, packages) => {
 
       const grossPckgWt = roundTo(
         requiredPositiveNumber(
-          getPackageValue(pkg.grossPckgWt, master.gross_pckg_wt),
+          master.gross_pckg_wt,
           `gross package weight for Package ${index + 1}`,
         ),
       );
@@ -1308,8 +1387,6 @@ const saveOrderPackages = async (orderId, packages) => {
   }
 };
 
-
-
 /* --------------------------------
    EXPORTS
 -------------------------------- */
@@ -1326,4 +1403,5 @@ module.exports = {
   updateShiprocketCancellation,
   saveOrderPackages,
   calculateOuterBoxDimensions,
+  updateShiprocketOrderStatus,
 };

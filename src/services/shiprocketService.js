@@ -26,6 +26,7 @@ const saveShiprocketLog = async ({
   http_status = null,
   is_success = false,
   error_message = null,
+  required = false,
 }) => {
   try {
     await pool.query(
@@ -57,8 +58,13 @@ const saveShiprocketLog = async ({
     console.log(`SHIPROCKET LOG SAVED: ${operation}`);
   } catch (error) {
     void logException(error);
-    // Logging failures must never interrupt the existing shipment flow.
+
     console.error("SHIPROCKET DB LOG ERROR:", error.message);
+
+    // Stop critical operations if their mandatory log cannot be saved.
+    if (required) {
+      throw new Error(`Unable to save mandatory Shiprocket log: ${operation}`);
+    }
   }
 };
 
@@ -191,11 +197,39 @@ const getHeaders = async () => ({
 // PICKUP LOCATION
 // =====================================================
 
+// const getPickupLocationByPincode = async (pincode) => {
+//   const normalizedPincode = String(pincode ?? "").trim();
+
+//   if (!/^\d{6}$/.test(normalizedPincode)) {
+//     throw new Error("Invalid pickup pincode.");
+//   }
+
+//   const headers = await getHeaders();
 const getPickupLocationByPincode = async (pincode) => {
   const normalizedPincode = String(pincode ?? "").trim();
 
   if (!/^\d{6}$/.test(normalizedPincode)) {
     throw new Error("Invalid pickup pincode.");
+  }
+
+  // HUB001 is the only registered ManaGanuga pickup hub.
+  if (normalizedPincode !== "500018") {
+    await saveShiprocketLog({
+      operation: "PICKUP_LOCATION_VALIDATION",
+      request_payload: {
+        pincode: normalizedPincode,
+      },
+      response_payload: {
+        validation_passed: false,
+        expected_pincode: "500018",
+      },
+      is_success: false,
+      error_message: "Invalid ManaGanuga pickup pincode",
+    });
+
+    throw new Error(
+      "Shiprocket pickup is permitted only from HUB001 (500018).",
+    );
   }
 
   const headers = await getHeaders();
@@ -312,11 +346,181 @@ const getPickupLocationByPincode = async (pincode) => {
     throw error;
   }
 };
+// =====================================================
+// FIND EXISTING SHIPROCKET SHIPMENT
+// =====================================================
 
+const findExistingShipment = async (orderId) => {
+  const result = await pool.query(
+    `
+    SELECT
+      response_payload->>'order_id' AS shiprocket_order_id,
+      response_payload->>'shipment_id' AS shipment_id,
+      response_payload->>'awb_code' AS awb_code
+    FROM public.shiprocket_log
+    WHERE order_id = $1
+      AND operation = 'CREATE_SHIPMENT'
+      AND is_success = TRUE
+      AND response_payload->>'shipment_id' IS NOT NULL
+    ORDER BY created_at DESC
+    LIMIT 1
+    `,
+    [String(orderId)],
+  );
+
+  return result.rows[0] || null;
+};
+// =====================================================
+// CHECK PREVIOUS SHIPMENT CREATION ATTEMPTS
+// =====================================================
+
+const findPreviousShipmentAttempt = async (orderId) => {
+  const result = await pool.query(
+    `
+    SELECT
+      id,
+      operation,
+      is_success,
+      http_status,
+      response_payload,
+      created_at
+    FROM public.shiprocket_log
+    WHERE order_id = $1
+      AND operation IN (
+        'CREATE_SHIPMENT',
+        'CREATE_SHIPMENT_RESULT',
+        'CREATE_SHIPMENT_ATTEMPT'
+      )
+    ORDER BY created_at DESC, id DESC
+    LIMIT 1
+    `,
+    [String(orderId)],
+  );
+
+  return result.rows[0] || null;
+};
+// =====================================================
+// CHECK PREVIOUS AWB ASSIGNMENT ATTEMPTS
+// =====================================================
+
+const findPreviousAwbAttempt = async (orderId, shipmentId) => {
+  const result = await pool.query(
+    `
+    SELECT
+      id,
+      operation,
+      awb_code,
+      is_success,
+      http_status,
+      response_payload,
+      created_at
+    FROM public.shiprocket_log
+    WHERE order_id = $1
+      AND request_payload->>'shipment_id' = $2
+      AND operation IN (
+        'AWB_ASSIGNMENT_ATTEMPT',
+        'AWB_ASSIGNMENT',
+        'AWB_ASSIGNMENT_RESULT'
+      )
+    ORDER BY created_at DESC, id DESC
+    LIMIT 1
+    `,
+    [String(orderId), String(shipmentId)],
+  );
+
+  return result.rows[0] || null;
+};
+// =====================================================
+// CHECK EXISTING ORDER IN SHIPROCKET
+// =====================================================
+
+const findShiprocketOrder = async (orderId) => {
+  const headers = await getHeaders();
+  const normalizedOrderId = String(orderId).trim();
+
+  try {
+    const response = await axios.get(`${BASE_URL}/orders`, {
+      headers,
+      params: {
+        filter_by: "channel_order_id",
+        filter: normalizedOrderId,
+      },
+    });
+
+    const orders = response.data?.data;
+
+    if (!Array.isArray(orders)) {
+      throw new Error("Invalid Shiprocket order lookup response");
+    }
+    const pagination = response.data?.meta?.pagination;
+
+    if (
+      !pagination ||
+      Number(pagination.current_page) !== 1 ||
+      Number(pagination.total_pages) !== 1 ||
+      Number(pagination.total) !== orders.length ||
+      Number(pagination.count) !== orders.length
+    ) {
+      throw new Error(
+        "Shiprocket order lookup results are incomplete or ambiguous",
+      );
+    }
+    const matches = orders.filter(
+      (item) => String(item.channel_order_id).trim() === normalizedOrderId,
+    );
+
+    if (matches.length > 1) {
+      throw new Error("Multiple matching Shiprocket orders found");
+    }
+
+    if (orders.length !== matches.length) {
+      throw new Error("Unexpected Shiprocket order lookup results");
+    }
+
+    const existingOrder = matches[0] || null;
+
+    await saveShiprocketLog({
+      order_id: normalizedOrderId,
+      operation: "EXISTING_SHIPMENT_CHECK",
+      request_payload: {
+        channel_order_id: normalizedOrderId,
+      },
+      response_payload: {
+        order_found: Boolean(existingOrder),
+        shiprocket_order_id: existingOrder?.id || null,
+        status: existingOrder?.status || null,
+      },
+      http_status: response.status,
+      is_success: true,
+    });
+
+    return existingOrder;
+  } catch (error) {
+    await saveShiprocketLog({
+      order_id: normalizedOrderId,
+      operation: "EXISTING_SHIPMENT_CHECK",
+      http_status: error.response?.status || null,
+      is_success: false,
+      error_message: "Unable to verify existing Shiprocket order",
+    });
+
+    throw new Error(
+      "Unable to verify existing Shiprocket order. Shipment creation stopped.",
+    );
+  }
+};
 // =====================================================
 // CREATE SHIPMENT
 // =====================================================
 
+// const createShipment = async ({
+//   order,
+//   address,
+//   warehouse,
+//   items,
+//   packageDetails,
+// }) => {
+//   const headers = await getHeaders();
 const createShipment = async ({
   order,
   address,
@@ -324,14 +528,110 @@ const createShipment = async ({
   items,
   packageDetails,
 }) => {
-  const headers = await getHeaders();
+  ensureShiprocketEnabled();
 
-  // Preserve existing validation behavior without creating
-  // SHIPMENT_VALIDATION log entries.
+  // =====================================================
+  // VALIDATE ORDER OWNERSHIP BEFORE SHIPROCKET REQUESTS
+  // =====================================================
+
+  const orderId = Number(order?.id);
+
+  if (!Number.isInteger(orderId) || orderId <= 0 || orderId > 2147483647) {
+    throw new Error("Invalid order ID for Shiprocket shipment.");
+  }
+
+  const orderResult = await pool.query(
+    `
+    SELECT
+      o.id,
+      o.hubcode,
+      o.delivery_method,
+      EXISTS (
+        SELECT 1
+        FROM public.user_info ui
+        INNER JOIN public.user_login ul
+          ON ul.user_id = ui.user_id
+        WHERE ul.role = 3
+          AND ul.is_active = 1
+          AND UPPER(TRIM(ui.hubid)) =
+              UPPER(TRIM(o.hubcode))
+      ) AS has_active_vendor
+    FROM public.orders o
+    WHERE o.id = $1
+    LIMIT 1
+    `,
+    [orderId],
+  );
+
+  const savedOrder = orderResult.rows[0];
+
+  if (!savedOrder) {
+    throw new Error("Order not found for Shiprocket shipment.");
+  }
+
+  const savedMethod = String(savedOrder.delivery_method || "")
+    .trim()
+    .toUpperCase()
+    .replace(/[\s-]+/g, "_");
+
+  const savedHub = String(savedOrder.hubcode || "")
+    .trim()
+    .toUpperCase();
+
+  const isVendorDelivery = ["SELF", "VENDOR", "VENDOR_DELIVERY"].includes(
+    savedMethod,
+  );
+
+  const isPlatformDelivery = ["MANAGANUGA", "MANA_GANUGA"].includes(
+    savedMethod,
+  );
+
+  const isVendorAssigned =
+    savedHub !== "" &&
+    savedHub !== "HUB001" &&
+    savedOrder.has_active_vendor === true &&
+    !isPlatformDelivery;
+
+  const hasUnknownMethod =
+    savedMethod !== "" && !isVendorDelivery && !isPlatformDelivery;
+
+  if (isVendorDelivery || isVendorAssigned || hasUnknownMethod) {
+    await saveShiprocketLog({
+      order_id: String(orderId),
+      operation: "SHIPMENT_OWNERSHIP_VALIDATION",
+      request_payload: {
+        order_id: orderId,
+        hubcode: savedHub || null,
+        delivery_method: savedMethod || null,
+      },
+      response_payload: {
+        validation_passed: false,
+        reason: "ORDER_NOT_ELIGIBLE_FOR_SHIPROCKET",
+      },
+      is_success: false,
+      error_message: "Order is not eligible for ManaGanuga Shiprocket delivery",
+    });
+
+    throw new Error(
+      "This order is not eligible for Shiprocket shipment creation.",
+    );
+  }
+
+  const headers = await getHeaders();
+  // Record shipment validation failures.
   const logShipmentValidationFailure = async (message) => {
+    await saveShiprocketLog({
+      order_id: String(order.id),
+      operation: "SHIPMENT_VALIDATION",
+      response_payload: {
+        validation_passed: false,
+      },
+      is_success: false,
+      error_message: message,
+    });
+
     throw new Error(message);
   };
-
   const fullName = String(address.full_name || "Customer").trim();
 
   const nameParts = fullName.split(/\s+/);
@@ -340,11 +640,6 @@ const createShipment = async ({
 
   const amount = Number(order.total_amount);
   const deliveryCharge = Number(order.delivery_charge || 0);
-
-  // const weight = Number(packageDetails?.weight ?? 0.5);
-  // const length = Number(packageDetails?.length ?? 10);
-  // const breadth = Number(packageDetails?.breadth ?? 10);
-  // const height = Number(packageDetails?.height ?? 10);
   const weight = Number(packageDetails?.weight);
   const length = Number(packageDetails?.length);
   const breadth = Number(packageDetails?.breadth);
@@ -464,8 +759,204 @@ const createShipment = async ({
     breadth: payload.breadth,
     height: payload.height,
   };
+  // =====================================================
+  // CHECK EXISTING SHIPMENT BEFORE CREATING A NEW ONE
+  // =====================================================
+  const logShipmentRecoveryFailure = async (
+    message,
+    stage = "EXISTING_SHIPMENT_CHECK",
+  ) => {
+    await saveShiprocketLog({
+      order_id: String(order.id),
+      operation: "SHIPMENT_RECOVERY_CHECK",
+      response_payload: {
+        stage,
+        recovery_allowed: false,
+        manual_verification_required: true,
+      },
+      is_success: false,
+      error_message: message,
+    });
 
-  // 1. Create the Shiprocket order.
+    throw new Error(message);
+  };
+  const localShipment = await findExistingShipment(order.id);
+
+  const previousShipmentAttempt = await findPreviousShipmentAttempt(order.id);
+
+  const existingShiprocketOrder = await findShiprocketOrder(order.id);
+
+  // A local shipment exists, but Shiprocket did not return it.
+  if (localShipment && !existingShiprocketOrder) {
+    await logShipmentRecoveryFailure(
+      "An existing shipment was found in local records but could not be verified in Shiprocket. Shipment creation stopped.",
+    );
+  }
+
+  // Prevent duplicate creation after an uncertain previous attempt.
+  if (previousShipmentAttempt && !existingShiprocketOrder) {
+    await logShipmentRecoveryFailure(
+      "A previous Shiprocket shipment creation attempt exists, but the shipment could not be verified. Manual reconciliation is required before retrying.",
+    );
+  }
+
+  // Check the existing Shiprocket order.
+  if (existingShiprocketOrder) {
+    const existingStatus = String(existingShiprocketOrder.status || "")
+      .trim()
+      .toUpperCase();
+
+    // Do not recreate cancelled shipments automatically.
+    if (
+      existingStatus === "CANCELED" ||
+      existingStatus === "CANCELLED" ||
+      Number(existingShiprocketOrder.status_code) === 5
+    ) {
+      await logShipmentRecoveryFailure(
+        "An existing Shiprocket order has been cancelled. Manual verification is required before creating another shipment.",
+      );
+    }
+
+    // Verify the existing shipment.
+    const existingShipments = existingShiprocketOrder.shipments;
+
+    if (!Array.isArray(existingShipments) || existingShipments.length !== 1) {
+      await logShipmentRecoveryFailure(
+        "Unable to identify a unique existing Shiprocket shipment.",
+      );
+    }
+
+    const existingShipment = existingShipments[0];
+
+    if (!existingShipment.id || !existingShiprocketOrder.id) {
+      await logShipmentRecoveryFailure(
+        "Existing Shiprocket shipment or order ID is missing.",
+      );
+    }
+
+    // Cross-check with the local shipment record.
+    if (
+      localShipment &&
+      (String(localShipment.shipment_id) !== String(existingShipment.id) ||
+        String(localShipment.shiprocket_order_id) !==
+          String(existingShiprocketOrder.id))
+    ) {
+      await logShipmentRecoveryFailure(
+        "Local and Shiprocket shipment records do not match.",
+      );
+    }
+
+    // Stop cancelled shipments.
+    if (Number(existingShipment.status) === 8) {
+      await logShipmentRecoveryFailure(
+        "The existing Shiprocket shipment has been cancelled.",
+      );
+    }
+
+    // Verify dimensions and weight.
+    const existingDimensions = String(existingShipment.dimensions || "")
+      .split("x")
+      .map((value) => Number(value.trim()));
+
+    const expectedDimensions = [length, breadth, height];
+
+    const dimensionsMatch =
+      existingDimensions.length === 3 &&
+      existingDimensions.every(
+        (value, index) =>
+          Number.isFinite(value) &&
+          Math.abs(value - expectedDimensions[index]) < 0.001,
+      );
+
+    const weightMatches =
+      Number.isFinite(Number(existingShipment.weight)) &&
+      Math.abs(Number(existingShipment.weight) - weight) < 0.001;
+
+    const pickupMatches =
+      String(existingShiprocketOrder.pickup_location || "").trim() ===
+      String(payload.pickup_location).trim();
+
+    if (!dimensionsMatch || !weightMatches || !pickupMatches) {
+      await logShipmentRecoveryFailure(
+        "Existing Shiprocket shipment details do not match the current packaging or pickup location.",
+      );
+    }
+
+    // Extract existing AWB.
+    const existingAwb = String(existingShipment.awb || "").trim();
+
+    // Check the previously recorded successful AWB assignment.
+    const previousAwbResult = await pool.query(
+      `
+    SELECT
+      awb_code,
+      request_payload->>'shipment_id' AS shipment_id,
+      response_payload->>'courier_name' AS courier_name
+    FROM public.shiprocket_log
+    WHERE order_id = $1
+      AND operation = 'AWB_ASSIGNMENT_RESULT'
+      AND is_success = TRUE
+      AND awb_code IS NOT NULL
+    ORDER BY created_at DESC, id DESC
+    LIMIT 1
+    `,
+      [String(order.id)],
+    );
+
+    const localAwb = previousAwbResult.rows[0] || null;
+
+    // Cross-check existing AWB against local records.
+    if (localAwb) {
+      if (String(localAwb.shipment_id) !== String(existingShipment.id)) {
+        await logShipmentRecoveryFailure(
+          "Existing AWB belongs to a different shipment.",
+        );
+      }
+
+      if (String(localAwb.awb_code).trim() !== existingAwb) {
+        await logShipmentRecoveryFailure(
+          "Local AWB and Shiprocket AWB do not match.",
+        );
+      }
+    }
+
+    // Existing AWB recovery remains blocked.
+    if (existingAwb) {
+      await logShipmentRecoveryFailure(
+        "Existing AWB found. Shipment recovery requires verification.",
+      );
+    }
+
+    // Check whether AWB assignment was previously attempted.
+    const previousAwbAttempt = await findPreviousAwbAttempt(
+      order.id,
+      existingShipment.id,
+    );
+
+    if (previousAwbAttempt) {
+      await logShipmentRecoveryFailure(
+        "A previous AWB assignment attempt exists. Verify the shipment in Shiprocket before retrying AWB assignment.",
+      );
+    }
+
+    // Recovery remains blocked until eligibility is verified.
+    await logShipmentRecoveryFailure(
+      "Existing shipment found without AWB. AWB assignment eligibility must be verified.",
+    );
+  }
+  // 1. Create the Shiprocket order.Attempt
+  await saveShiprocketLog({
+    order_id: String(order.id),
+    operation: "CREATE_SHIPMENT_ATTEMPT",
+    request_payload: safeRequestPayload,
+    response_payload: {
+      attempt_recorded: true,
+      outcome: "PENDING",
+    },
+    is_success: true,
+    required: true,
+  });
+  // 1. Create the Shiprocket order
   let orderResponse;
 
   try {
@@ -474,29 +965,9 @@ const createShipment = async ({
       payload,
       { headers },
     );
-
-    await saveShiprocketLog({
-      order_id: String(order.id),
-      operation: "CREATE_SHIPMENT",
-      request_payload: safeRequestPayload,
-      response_payload: {
-        order_id: orderResponse.data?.order_id || null,
-        shipment_id: orderResponse.data?.shipment_id || null,
-        status: orderResponse.data?.status || null,
-        status_code: orderResponse.data?.status_code || null,
-        awb_code: orderResponse.data?.awb_code || null,
-        response_keys:
-          orderResponse.data && typeof orderResponse.data === "object"
-            ? Object.keys(orderResponse.data)
-            : [],
-      },
-      http_status: orderResponse.status,
-      is_success: true,
-    });
-
-    console.log("SHIPROCKET ORDER CREATED SUCCESSFULLY");
   } catch (error) {
     void logException(error);
+
     await saveShiprocketLog({
       order_id: String(order.id),
       operation: "CREATE_SHIPMENT",
@@ -518,6 +989,46 @@ const createShipment = async ({
     throw error;
   }
 
+  // Extract the provider identifiers.
+  const shiprocketOrderId = orderResponse.data?.order_id || null;
+
+  const returnedShipmentId = orderResponse.data?.shipment_id || null;
+
+  // Save the provider response before continuing.
+  await saveShiprocketLog({
+    order_id: String(order.id),
+    operation: "CREATE_SHIPMENT",
+    request_payload: safeRequestPayload,
+    response_payload: {
+      order_id: shiprocketOrderId,
+      shipment_id: returnedShipmentId,
+      status: orderResponse.data?.status || null,
+      status_code: orderResponse.data?.status_code ?? null,
+      awb_code: orderResponse.data?.awb_code || null,
+      response_keys:
+        orderResponse.data && typeof orderResponse.data === "object"
+          ? Object.keys(orderResponse.data)
+          : [],
+    },
+    http_status: orderResponse.status,
+    is_success: Boolean(shiprocketOrderId && returnedShipmentId),
+    error_message:
+      shiprocketOrderId && returnedShipmentId
+        ? null
+        : "Shiprocket order ID or shipment ID is missing",
+    required: true,
+  });
+
+  if (!shiprocketOrderId) {
+    throw new Error(
+      "Shiprocket order ID is missing. Manual verification is required.",
+    );
+  }
+
+  if (returnedShipmentId) {
+    console.log("SHIPROCKET ORDER CREATED SUCCESSFULLY");
+  }
+
   // 2. Check whether Shiprocket returned a shipment ID.
   const shipmentId = orderResponse.data?.shipment_id;
 
@@ -537,13 +1048,9 @@ const createShipment = async ({
       error_message: "Shiprocket order response did not contain a shipment ID",
     });
 
-    return {
-      order: orderResponse.data,
-      shipment_id: null,
-      awb_code: null,
-      message:
-        "Order created or accepted; shipment ID not returned. Check Shiprocket order details.",
-    };
+    throw new Error(
+      "Shiprocket did not return a shipment ID. Verify the existing Shiprocket order before retrying.",
+    );
   }
 
   await saveShiprocketLog({
@@ -560,10 +1067,128 @@ const createShipment = async ({
     is_success: true,
   });
 
+  // Verify the newly created shipment before assigning AWB.
+  // const verifiedOrder = await findShiprocketOrder(order.id);
+  // Allow time for Shiprocket order synchronization.
+  let verifiedOrder = null;
+
+  const maxAttempts = 5;
+  const retryDelay = 2000;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    console.log(`SHIPROCKET ORDER VERIFICATION: ${attempt}/${maxAttempts}`);
+
+    verifiedOrder = await findShiprocketOrder(order.id);
+
+    if (verifiedOrder) {
+      console.log("SHIPROCKET ORDER VERIFIED SUCCESSFULLY");
+      break;
+    }
+
+    if (attempt < maxAttempts) {
+      await new Promise((resolve) => setTimeout(resolve, retryDelay));
+    }
+  }
+  if (!verifiedOrder) {
+    await logShipmentRecoveryFailure(
+      "Newly created Shiprocket order could not be verified.",
+      "PRE_AWB_VERIFICATION",
+    );
+  }
+
+  if (String(verifiedOrder.id) !== String(shiprocketOrderId)) {
+    await logShipmentRecoveryFailure(
+      "Created Shiprocket order ID does not match the verified order.",
+      "PRE_AWB_VERIFICATION",
+    );
+  }
+
+  const verifiedShipments = verifiedOrder.shipments;
+
+  if (!Array.isArray(verifiedShipments) || verifiedShipments.length !== 1) {
+    await logShipmentRecoveryFailure(
+      "Unable to verify a unique Shiprocket shipment.",
+      "PRE_AWB_VERIFICATION",
+    );
+  }
+
+  const verifiedShipment = verifiedShipments[0];
+
+  if (String(verifiedShipment.id) !== String(shipmentId)) {
+    await logShipmentRecoveryFailure(
+      "Created shipment ID does not match the verified shipment.",
+      "PRE_AWB_VERIFICATION",
+    );
+  }
+
+  const verifiedStatus = String(verifiedOrder.status || "")
+    .trim()
+    .toUpperCase();
+
+  if (
+    verifiedStatus === "CANCELED" ||
+    verifiedStatus === "CANCELLED" ||
+    Number(verifiedOrder.status_code) === 5 ||
+    Number(verifiedShipment.status) === 8
+  ) {
+    await logShipmentRecoveryFailure(
+      "Cancelled Shiprocket shipment cannot be assigned an AWB.",
+      "PRE_AWB_VERIFICATION",
+    );
+  }
+
+  const verifiedAwb = String(verifiedShipment.awb || "").trim();
+
+  if (verifiedAwb || orderResponse.data?.awb_code) {
+    await logShipmentRecoveryFailure(
+      "An AWB already exists or was returned during creation. Verify existing AWB before proceeding.",
+      "PRE_AWB_VERIFICATION",
+    );
+  }
+
+  const previousAwbAttempt = await findPreviousAwbAttempt(order.id, shipmentId);
+
+  if (previousAwbAttempt) {
+    await logShipmentRecoveryFailure(
+      "A previous AWB assignment attempt exists. Manual verification is required.",
+      "PRE_AWB_VERIFICATION",
+    );
+  }
+
+  // All existing pre-AWB verification checks passed.
+  await saveShiprocketLog({
+    order_id: String(order.id),
+    operation: "PRE_AWB_VERIFICATION",
+    request_payload: {
+      shiprocket_order_id: shiprocketOrderId,
+      shipment_id: shipmentId,
+    },
+    response_payload: {
+      verification_passed: true,
+      existing_awb_found: false,
+      previous_awb_attempt_found: false,
+    },
+    is_success: true,
+  });
   // 3. Request courier/AWB assignment.
   const awbPayload = {
     shipment_id: shipmentId,
   };
+
+  // Record the AWB assignment attempt before calling Shiprocket.
+  await saveShiprocketLog({
+    order_id: String(order.id),
+    operation: "AWB_ASSIGNMENT_ATTEMPT",
+    request_payload: {
+      shipment_id: shipmentId,
+    },
+    response_payload: {
+      attempt_recorded: true,
+      outcome: "PENDING",
+    },
+    is_success: true,
+    required: true,
+  });
 
   let awbResponse;
 
@@ -616,49 +1241,137 @@ const createShipment = async ({
   }
 
   // 2. Extract AWB and courier details.
-  const awbCode =
+  const rawAwbCode =
     awbResponse.data?.response?.data?.awb_code ||
     awbResponse.data?.awb_code ||
     null;
+
+  const awbCode =
+    typeof rawAwbCode === "string" || typeof rawAwbCode === "number"
+      ? String(rawAwbCode).trim() || null
+      : null;
 
   const courierName =
     awbResponse.data?.response?.data?.courier_name ||
     awbResponse.data?.courier_name ||
     null;
+  // =====================================================
+  // SAFE AWB RESPONSE DIAGNOSTICS
+  // =====================================================
 
-  // 3. API request succeeded.
+  const awbResponseBody = awbResponse.data || {};
+
+  const awbResponseDetails = awbResponseBody.response?.data || {};
+
+  const safeStatus = (value) => {
+    if (typeof value === "boolean") return value;
+
+    if (typeof value === "number" && Number.isFinite(value)) {
+      return value;
+    }
+
+    if (typeof value === "string" && /^\d{1,5}$/.test(value)) {
+      return value;
+    }
+
+    return null;
+  };
+
+  const providerMessages = [
+    awbResponseBody.message,
+    awbResponseBody.error,
+    awbResponseBody.response?.message,
+    awbResponseDetails.message,
+    awbResponseDetails.error,
+    awbResponseDetails.awb_assign_error,
+  ]
+    .filter((value) => typeof value === "string")
+    .join(" ")
+    .toLowerCase();
+
+  let awbFailureReason = null;
+
+  if (!awbCode) {
+    if (/insufficient|low balance|recharge|wallet/.test(providerMessages)) {
+      awbFailureReason = "WALLET_OR_BALANCE_ERROR";
+    } else if (
+      /not serviceable|unserviceable|serviceability/.test(providerMessages)
+    ) {
+      awbFailureReason = "COURIER_NOT_SERVICEABLE";
+    } else if (/already assigned|already generated/.test(providerMessages)) {
+      awbFailureReason = "AWB_ALREADY_ASSIGNED";
+    } else if (/courier/.test(providerMessages)) {
+      awbFailureReason = "COURIER_ASSIGNMENT_ERROR";
+    } else if (/shipment/.test(providerMessages)) {
+      awbFailureReason = "SHIPMENT_ERROR";
+    } else {
+      awbFailureReason = "UNKNOWN_AWB_ERROR";
+    }
+  }
+
+  const safeAwbDiagnostics = {
+    awb_assign_status: safeStatus(
+      awbResponseBody.awb_assign_status ?? awbResponseDetails.awb_assign_status,
+    ),
+    status_code: safeStatus(
+      awbResponseBody.status_code ?? awbResponseDetails.status_code,
+    ),
+    awb_returned: Boolean(awbCode),
+    courier_returned: Boolean(courierName),
+    failure_reason: awbFailureReason,
+    response_keys: Object.keys(awbResponseBody),
+    nested_response_keys: Object.keys(awbResponseDetails),
+  };
+
+  console.log("SHIPROCKET AWB RESPONSE DIAGNOSTICS:", safeAwbDiagnostics);
+
+  // 3. Record AWB assignment API response.
   await saveShiprocketLog({
     order_id: String(order.id),
     operation: "AWB_ASSIGNMENT",
+
     request_payload: {
       shipment_id: shipmentId,
     },
+
     response_payload: {
       response_received: true,
-      awb_returned: Boolean(awbCode),
-      courier_returned: Boolean(courierName),
+      ...safeAwbDiagnostics,
     },
+
     http_status: awbResponse.status,
-    is_success: true,
+
+    is_success: Boolean(awbCode),
+
+    error_message: awbCode ? null : awbFailureReason,
   });
 
-  // 4. Record whether an AWB was actually returned.
+  // 4. Record actual AWB assignment result.
   await saveShiprocketLog({
     order_id: String(order.id),
     operation: "AWB_ASSIGNMENT_RESULT",
+
     awb_code: awbCode,
+
     request_payload: {
       shipment_id: shipmentId,
     },
+
     response_payload: {
-      awb_returned: Boolean(awbCode),
+      ...safeAwbDiagnostics,
       awb_code: awbCode,
-      courier_returned: Boolean(courierName),
       courier_name: courierName,
     },
+
     http_status: awbResponse.status,
+
     is_success: Boolean(awbCode),
-    error_message: awbCode ? null : "Shiprocket did not return an AWB code",
+
+    error_message: awbCode
+      ? null
+      : `AWB assignment failed: ${awbFailureReason}`,
+
+    required: true,
   });
 
   // 5. Stop if AWB is missing.
@@ -678,7 +1391,211 @@ const createShipment = async ({
     courier_name: courierName,
   };
 };
+// =====================================================
+// SAVE SHIPMENT MOVEMENT EVENTS
+// =====================================================
 
+const saveShipmentMovementEvents = async ({ orderId, awb, trackingData }) => {
+  try {
+    const normalizedAwb = String(awb || "").trim();
+
+    if (!normalizedAwb) {
+      return;
+    }
+    const trackedAwb = String(
+      trackingData?.shipment_track?.[0]?.awb_code || "",
+    ).trim();
+
+    // Do not associate tracking movements with an incorrect AWB.
+    if (trackedAwb && trackedAwb !== normalizedAwb) {
+      await saveShiprocketLog({
+        order_id: orderId ? String(orderId) : null,
+        operation: "SHIPMENT_MOVEMENT",
+        awb_code: normalizedAwb,
+        is_success: false,
+        error_message: "Tracking response AWB does not match the requested AWB",
+      });
+
+      return;
+    }
+    const activities = trackingData?.shipment_track_activities;
+
+    if (!Array.isArray(activities)) {
+      return;
+    }
+
+    for (const activity of activities) {
+      const eventDate = String(activity?.date || "").trim();
+
+      const statusCode = String(activity?.["sr-status"] ?? "").trim();
+
+      const activityCode = String(activity?.status ?? "").trim();
+
+      // Validate operational fields before logging.
+      const validEventDate = /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}$/.test(
+        eventDate,
+      );
+
+      const validStatusCode = /^\d{1,5}$/.test(statusCode);
+
+      const validActivityCode = /^[A-Za-z0-9_-]{1,30}$/.test(activityCode);
+
+      // Skip invalid or incomplete tracking activities.
+      if (!validEventDate || (!validStatusCode && !validActivityCode)) {
+        continue;
+      }
+
+      const safeStatusCode = validStatusCode ? statusCode : "";
+
+      const safeActivityCode = validActivityCode ? activityCode : "";
+
+      // Identify repeated provider events.
+      const eventKey = JSON.stringify([
+        normalizedAwb,
+        eventDate,
+        safeStatusCode,
+        safeActivityCode,
+      ]);
+
+      const eventPayload = {
+        event_key: eventKey,
+        event_date: eventDate,
+        status_code: safeStatusCode || null,
+        activity_code: safeActivityCode || null,
+        source: "TRACKING_API",
+      };
+      await pool.query(
+        `
+    INSERT INTO public.shiprocket_log (
+      order_id,
+      operation,
+      awb_code,
+      request_payload,
+      response_payload,
+      is_success
+    )
+    SELECT
+      $1::varchar,
+      'SHIPMENT_MOVEMENT',
+      $2::varchar,
+      $3::jsonb,
+      $4::jsonb,
+      TRUE
+    WHERE NOT EXISTS (
+      SELECT 1
+      FROM public.shiprocket_log
+      WHERE awb_code = $2::varchar
+        AND operation = 'SHIPMENT_MOVEMENT'
+        AND response_payload->>'event_key' = $5::text
+    )
+  `,
+        [
+          orderId ? String(orderId) : null,
+          normalizedAwb,
+          JSON.stringify({
+            awb: normalizedAwb,
+          }),
+          JSON.stringify(eventPayload),
+          eventKey,
+        ],
+      );
+
+      //   await pool.query(
+      //     `
+      //     INSERT INTO public.shiprocket_log (
+      //       order_id,
+      //       operation,
+      //       awb_code,
+      //       request_payload,
+      //       response_payload,
+      //       is_success
+      //     )
+      //     SELECT
+      //       $1,
+      //       'SHIPMENT_MOVEMENT',
+      //       $2,
+      //       $3::jsonb,
+      //       $4::jsonb,
+      //       TRUE
+      //     WHERE NOT EXISTS (
+      //       SELECT 1
+      //       FROM public.shiprocket_log
+      //       WHERE awb_code = $2
+      //         AND operation = 'SHIPMENT_MOVEMENT'
+      //         AND response_payload->>'event_key' = $5
+      //     )
+      //     `,
+      //     [
+      //       orderId ? String(orderId) : null,
+      //       normalizedAwb,
+      //       JSON.stringify({
+      //         awb: normalizedAwb,
+      //       }),
+      //       JSON.stringify(eventPayload),
+      //       eventKey,
+      //     ],
+      //   );
+    }
+
+    console.log("SHIPROCKET MOVEMENT EVENTS PROCESSED:", normalizedAwb);
+  } catch (error) {
+    console.error("SHIPROCKET MOVEMENT LOG ERROR:", error.message);
+
+    await saveShiprocketLog({
+      order_id: orderId ? String(orderId) : null,
+      operation: "SHIPMENT_MOVEMENT",
+      awb_code: String(awb || "").trim() || null,
+      is_success: false,
+      error_message: "Unable to record shipment movement events",
+    });
+  }
+};
+// =====================================================
+// EXTRACT ACTUAL SHIPROCKET SHIPMENT STATUS
+// =====================================================
+
+const extractShiprocketStatus = (trackingResponse, expectedAwb) => {
+  const normalizedAwb = String(expectedAwb || "").trim();
+
+  if (!normalizedAwb) {
+    return null;
+  }
+
+  const trackingData = trackingResponse?.tracking_data;
+
+  if (!trackingData || Number(trackingData.track_status) !== 1) {
+    return null;
+  }
+
+  if (!Array.isArray(trackingData.shipment_track)) {
+    return null;
+  }
+
+  // Find the shipment matching our order's AWB.
+  const matchingShipments = trackingData.shipment_track.filter(
+    (shipment) => String(shipment?.awb_code || "").trim() === normalizedAwb,
+  );
+
+  if (matchingShipments.length !== 1) {
+    return null;
+  }
+
+  const shipment = matchingShipments[0];
+
+  // Receive the actual status from Shiprocket.
+  const actualStatus = shipment.current_status;
+
+  if (typeof actualStatus !== "string" || !actualStatus.trim()) {
+    return null;
+  }
+
+  return {
+    status: actualStatus.trim(),
+    status_code: trackingData.shipment_status ?? null,
+    awb_code: normalizedAwb,
+    courier_name: shipment.courier_name || null,
+  };
+};
 // =====================================================
 // TRACK SHIPMENT
 // =====================================================
@@ -722,6 +1639,13 @@ const trackShipment = async (awb, orderId = null) => {
     });
 
     console.log("SHIPROCKET TRACKING RESPONSE LOGGED");
+
+    // Record individual shipment movement events.
+    await saveShipmentMovementEvents({
+      orderId,
+      awb: normalizedAwb,
+      trackingData: response.data?.tracking_data,
+    });
 
     // Preserve the original Shiprocket response for existing callers.
     return response.data;
@@ -823,4 +1747,7 @@ module.exports = {
   getPickupLocationByPincode,
   saveShiprocketLog,
   getOrderStatus,
+  findExistingShipment,
+  findShiprocketOrder,
+  extractShiprocketStatus,
 };

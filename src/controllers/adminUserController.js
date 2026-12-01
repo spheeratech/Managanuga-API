@@ -1,4 +1,3 @@
-
 const { logException } = require("../utils/exceptionLogger.js");
 const pool = require("../../db");
 const AdminUser = require("../models/AdminUser");
@@ -51,6 +50,7 @@ const createUser = async (req, res) => {
       state,
       pincode,
       subscription,
+      hubid,
       bankAccountNumber,
       ifscCode,
       bankHolderName,
@@ -171,6 +171,18 @@ const createUser = async (req, res) => {
       return res.status(403).json({
         success: false,
         message: "Creator account is inactive",
+      });
+    }
+    // --------------------------------------------------
+    // VALIDATE VENDOR HUB
+    // --------------------------------------------------
+
+    const selectedHubId = targetRole === "VENDOR" ? clean(hubid) : null;
+
+    if (targetRole === "VENDOR" && !selectedHubId) {
+      return res.status(400).json({
+        success: false,
+        message: "Please select a hub for the vendor",
       });
     }
     // --------------------------------------------------
@@ -297,6 +309,8 @@ const createUser = async (req, res) => {
         pincode: clean(pincode),
         subscription: clean(subscription),
         mobile: clean(mobileNo),
+        // ADDED: Hub assignment only for vendor
+        hubid: selectedHubId,
         // ✅ Add these lines here:
         bankAccountNumber: clean(bankAccountNumber),
         ifscCode: clean(ifscCode)?.toUpperCase(),
@@ -418,7 +432,8 @@ const createUser = async (req, res) => {
         city: user.info.city,
         state: user.info.state,
         pincode: user.info.pincode,
-
+        // ADDED: Return assigned hub ID
+        hubid: user.info.hubid ?? null,
         subscription: user.info.subscription,
         referralBenefit: user.info.referral_benefit,
         // Add these lines back into your response object:
@@ -445,7 +460,18 @@ const createUser = async (req, res) => {
     // ROLLBACK
     // --------------------------------------------------
     await client.query("ROLLBACK");
-
+    if (
+      error.code === "P0001" &&
+      [
+        "Hub selection is required for vendor",
+        "Invalid or inactive hub selected",
+      ].includes(error.message)
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: error.message,
+      });
+    }
     console.error("Create user error:", error);
 
     return res.status(500).json({
@@ -709,6 +735,7 @@ const updateUser = async (req, res) => {
       pincode,
       subscription,
       isActive,
+      hubid,
       bankAccountNumber,
       ifscCode,
       bankHolderName,
@@ -762,6 +789,8 @@ const updateUser = async (req, res) => {
       city: clean(city),
       state: clean(state),
       pincode: clean(pincode),
+      // ADDED: Preserve existing hub if not supplied
+      hubid: hubid === undefined ? undefined : clean(hubid),
       subscription: clean(subscription),
       isActive,
       bankAccountNumber: clean(bankAccountNumber),
@@ -804,10 +833,33 @@ const updateUser = async (req, res) => {
       message: "User profile updated successfully",
       data: updatedUser,
     });
+    // } catch (error) {
+    //   void logException(error);
+    //   await client.query("ROLLBACK");
+    //   console.error("Update user error:", error);
+    //   return res.status(500).json({
+    //     success: false,
+    //     message: "Failed to update user",
+    //     error: error.message,
+    //   });
+    // } finally {
+    //   client.release();
+    // }
   } catch (error) {
     void logException(error);
+
     await client.query("ROLLBACK");
+
     console.error("Update user error:", error);
+
+    // ADDED: Handle invalid vendor hub selection
+    if (error.statusCode === 400) {
+      return res.status(400).json({
+        success: false,
+        message: error.message,
+      });
+    }
+
     return res.status(500).json({
       success: false,
       message: "Failed to update user",

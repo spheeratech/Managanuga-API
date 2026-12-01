@@ -8,6 +8,7 @@ const {
   createPackage,
   updatePackage,
   updatePackageStatus,
+  deletePackage,
 } = require("../controllers/packageController");
 
 // Super Admin and Vendor can view packages.
@@ -35,6 +36,9 @@ router.patch(
   requireAuthenticatedRole("SUPER_ADMIN", "userId", false),
   updatePackageStatus,
 );
-
+router.delete(
+  "/:pckgId",
+  requireAuthenticatedRole("SUPER_ADMIN", "userId", false),
+  deletePackage,
+);
 module.exports = router;
-

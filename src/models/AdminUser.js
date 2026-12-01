@@ -1,4 +1,3 @@
-
 const { logException } = require("../utils/exceptionLogger.js");
 const pool = require("../../db");
 const { getRoleName } = require("../utils/userRoles");
@@ -186,7 +185,7 @@ const AdminUser = {
       $6, $7, $8, $9, $10,
       $11, $12, $13, $14, $15,
       $16, $17, $18, $19, $20,
-      $21, $22, $23, $24, $25
+      $21, $22, $23, $24, $25, $26::VARCHAR
     )
     `,
       [
@@ -217,6 +216,8 @@ const AdminUser = {
         infoData.contactPersonName || null, // $23
         infoData.contactPersonNumber || null, // $24
         infoData.referralBenefit ?? null, // $25
+        // ADDED: Only vendor receives selected hub ID
+        roleId === 3 ? infoData.hubid || null : null, // $26
       ],
     );
 
@@ -277,6 +278,9 @@ const AdminUser = {
       contact_person_number: user.contact_person_mobile ?? null,
 
       referral_benefit: user.referral_benefit ?? null,
+      // ADDED: Vendor assigned hub information
+      hubid: user.hubid ?? null,
+      hub_name: user.hub_name ?? null,
     }));
   },
 
@@ -356,16 +360,104 @@ const AdminUser = {
   // --------------------------------------------------
   // UPDATE USER
   // --------------------------------------------------
+  // async updateUser(client, userId, data) {
+  //   let roleId = null;
+  //   if (data.role) {
+  //     const roleResult = await client.query(
+  //       `
+  //       SELECT id
+  //       FROM lkp_user_roles
+  //       WHERE UPPER(TRIM(role_name)) = UPPER(TRIM($1))
+  //       LIMIT 1
+  //       `,
+  //       [data.role],
+  //     );
+
+  //     if (roleResult.rows.length === 0) {
+  //       throw new Error(`Role "${data.role}" not found in lkp_user_roles`);
+  //     }
+
+  //     roleId = roleResult.rows[0].id;
+  //   }
+
+  //   await client.query(
+  //     `
+  //     UPDATE user_login
+  //     SET
+  //       mobile_no = COALESCE($1, mobile_no),
+  //       role = COALESCE($2, role),
+  //       is_active = COALESCE($3, is_active)
+  //     WHERE user_id = $4
+  //     `,
+  //     [data.mobileNo, roleId, data.isActive, userId],
+  //   );
+
+  //   const infoResult = await client.query(
+  //     `
+  //     UPDATE user_info
+  //     SET
+  //       first_name = $1,
+  //       last_name = $2,
+  //       email = $3,
+  //       address = $4,
+  //       city = $5,
+  //       state = $6,
+  //       pincode = $7,
+  //       subscription = $8,
+  //       mobile = $9,
+  //       bank_account_no = $10,
+  //       ifsc_code = $11,
+  //       bank_holder_name = $12,
+  //       bank_name = $13,
+  //       contact_person_name = $14,
+  //       contact_person_mobile = $15,
+  //        is_active = COALESCE($16, is_active),
+  //     referral_benefit = COALESCE($17, referral_benefit)
+  //   WHERE user_id = $18
+  //       RETURNING *
+  //     `,
+  //     [
+  //       data.firstName,
+  //       data.lastName,
+  //       data.email,
+  //       data.address,
+  //       data.city,
+  //       data.state,
+  //       data.pincode,
+  //       data.subscription,
+  //       data.mobileNo,
+  //       data.bankAccountNumber,
+  //       data.ifscCode,
+  //       data.bankHolderName,
+  //       data.bankName,
+  //       data.contactPersonName,
+  //       data.contactPersonNumber,
+  //       data.isActive,
+  //       data.referralBenefit ?? null,
+  //       userId,
+  //     ],
+  //   );
+
+  //   return infoResult.rows[0] || null;
+  // },
+  // --------------------------------------------------
+  // UPDATE USER
+  // --------------------------------------------------
   async updateUser(client, userId, data) {
+    // --------------------------------------------------
+    // EXISTING ROLE VALIDATION
+    // --------------------------------------------------
+
     let roleId = null;
+
     if (data.role) {
       const roleResult = await client.query(
         `
-        SELECT id
-        FROM lkp_user_roles
-        WHERE UPPER(TRIM(role_name)) = UPPER(TRIM($1))
-        LIMIT 1
-        `,
+      SELECT id
+      FROM lkp_user_roles
+      WHERE UPPER(TRIM(role_name)) = UPPER(TRIM($1))
+      LIMIT 1
+      `,
         [data.role],
       );
 
@@ -376,22 +468,124 @@ const AdminUser = {
       roleId = roleResult.rows[0].id;
     }
 
+    // --------------------------------------------------
+    // ADDED: GET EXISTING USER ROLE AND HUB
+    // --------------------------------------------------
+
+    const existingResult = await client.query(
+      `
+    SELECT
+        ul.role,
+        ui.hubid
+    FROM public.user_login ul
+    JOIN public.user_info ui
+        ON ui.user_id = ul.user_id
+    WHERE ul.user_id = $1
+    FOR UPDATE OF ul, ui
+    `,
+      [userId],
+    );
+
+    if (existingResult.rows.length === 0) {
+      return null;
+    }
+
+    const existingUser = existingResult.rows[0];
+
+    const effectiveRoleId = Number(roleId ?? existingUser.role);
+
+    // --------------------------------------------------
+    // ADDED: VENDOR HUB ASSIGNMENT
+    // --------------------------------------------------
+
+    let assignedHubId = null;
+
+    if (effectiveRoleId === 3) {
+      // Preserve existing hub if no change is requested
+      if (data.hubid === undefined && Number(existingUser.role) === 3) {
+        assignedHubId = existingUser.hubid;
+      } else {
+        const selectedHubId = data.hubid;
+
+        if (!selectedHubId) {
+          const error = new Error("Please select a hub for the vendor");
+
+          error.statusCode = 400;
+          throw error;
+        }
+
+        // Check selected ID in existing hubs table
+        const hubResult = await client.query(
+          `
+        SELECT h.hubid
+        FROM public.hubs h
+        WHERE h.hubid = $1
+          AND h.is_active = 1
+        LIMIT 1
+        `,
+          [selectedHubId],
+        );
+
+        if (hubResult.rows.length > 0) {
+          assignedHubId = hubResult.rows[0].hubid;
+        } else {
+          // Check selected ID in existing hubroute table
+          const routeResult = await client.query(
+            `
+          SELECT hr.hubid
+          FROM public.hubroute hr
+          JOIN public.hubs h
+              ON h.hubid = hr.hubid
+          WHERE hr.hubrouteid = $1
+            AND hr.is_active = 1
+            AND h.is_active = 1
+          LIMIT 1
+          `,
+            [selectedHubId],
+          );
+
+          if (routeResult.rows.length > 0) {
+            assignedHubId = routeResult.rows[0].hubid;
+          }
+        }
+
+        // Reject invalid or inactive hub selection
+        if (!assignedHubId) {
+          const error = new Error("Invalid or inactive hub selected");
+
+          error.statusCode = 400;
+          throw error;
+        }
+      }
+    } else {
+      // Other roles do not require hub assignment
+      assignedHubId = null;
+    }
+
+    // --------------------------------------------------
+    // EXISTING USER LOGIN UPDATE
+    // --------------------------------------------------
+
     await client.query(
       `
-      UPDATE user_login
-      SET 
+    UPDATE user_login
+    SET
         mobile_no = COALESCE($1, mobile_no),
         role = COALESCE($2, role),
         is_active = COALESCE($3, is_active)
-      WHERE user_id = $4
-      `,
+    WHERE user_id = $4
+    `,
       [data.mobileNo, roleId, data.isActive, userId],
     );
 
+    // --------------------------------------------------
+    // UPDATE USER INFO
+    // --------------------------------------------------
+
     const infoResult = await client.query(
       `
-      UPDATE user_info
-      SET 
+    UPDATE user_info
+    SET
         first_name = $1,
         last_name = $2,
         email = $3,
@@ -407,30 +601,37 @@ const AdminUser = {
         bank_name = $13,
         contact_person_name = $14,
         contact_person_mobile = $15,
-         is_active = COALESCE($16, is_active),
-      referral_benefit = COALESCE($17, referral_benefit)
-    WHERE user_id = $18
-        RETURNING *
-      `,
+        is_active = COALESCE($16, is_active),
+        referral_benefit = COALESCE($17, referral_benefit),
+
+        hubid = $18
+
+    WHERE user_id = $19
+
+    RETURNING *
+    `,
       [
-        data.firstName,
-        data.lastName,
-        data.email,
-        data.address,
-        data.city,
-        data.state,
-        data.pincode,
-        data.subscription,
-        data.mobileNo,
-        data.bankAccountNumber,
-        data.ifscCode,
-        data.bankHolderName,
-        data.bankName,
-        data.contactPersonName,
-        data.contactPersonNumber,
-        data.isActive,
-        data.referralBenefit ?? null,
-        userId,
+        data.firstName, // $1
+        data.lastName, // $2
+        data.email, // $3
+        data.address, // $4
+        data.city, // $5
+        data.state, // $6
+        data.pincode, // $7
+        data.subscription, // $8
+        data.mobileNo, // $9
+        data.bankAccountNumber, // $10
+        data.ifscCode, // $11
+        data.bankHolderName, // $12
+        data.bankName, // $13
+        data.contactPersonName, // $14
+        data.contactPersonNumber, // $15
+        data.isActive, // $16
+        data.referralBenefit ?? null, // $17
+
+        assignedHubId, // $18
+
+        userId, // $19
       ],
     );
 
