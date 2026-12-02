@@ -1,7 +1,37 @@
 const { logException } = require("../utils/exceptionLogger.js");
 const pool = require("../../db");
 const { getRoleName } = require("../utils/userRoles");
+const validateAvailableVendorHub = async (client, hubid, userId) => {
+  if (!hubid) {
+    const error = new Error("Please select a hub for the vendor");
+    error.statusCode = 400;
+    throw error;
+  }
 
+  const result = await client.query(
+    `
+    SELECT ul.user_id
+    FROM public.user_info ui
+    JOIN public.user_login ul
+        ON ul.user_id = ui.user_id
+    WHERE ui.hubid = $1
+      AND ul.role = 3
+      AND ul.is_active = 1
+      AND ul.user_id <> $2
+    LIMIT 1
+    `,
+    [hubid, userId],
+  );
+
+  if (result.rows.length > 0) {
+    const error = new Error(
+      "This hub is already assigned to another active vendor",
+    );
+
+    error.statusCode = 409;
+    throw error;
+  }
+};
 const AdminUser = {
   async findByUsername(username) {
     const result = await pool.query(
@@ -45,116 +75,6 @@ const AdminUser = {
     return result.rows[0] || null;
   },
 
-  // --------------------------------------------------
-  // CREATE USER
-  // --------------------------------------------------
-  // async createUser(client, loginData, infoData) {
-  //   // Resolve the numeric role ID from lkp_user_roles
-  //   const roleResult = await client.query(
-  //     `
-  //     SELECT id
-  //     FROM lkp_user_roles
-  //     WHERE UPPER(TRIM(role_name)) = UPPER(TRIM($1))
-  //     LIMIT 1
-  //     `,
-  //     [loginData.role],
-  //   );
-
-  //   if (roleResult.rows.length === 0) {
-  //     throw new Error(`Role "${loginData.role}" not found in lkp_user_roles`);
-  //   }
-
-  //   const roleId = roleResult.rows[0].id;
-
-  //   // Store the numeric role ID in the existing role column.
-  //   // Store the ID directly in the role column.
-  //   const loginResult = await client.query(
-  //     `
-  //     INSERT INTO user_login (
-  //       user_id,
-  //       username,
-  //       mobile_no,
-  //       password,
-  //       role,
-  //       is_active,
-  //       created_by,
-  //       assigned_by,
-  //       relationship_type
-  //     )
-  //     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-  //     RETURNING *
-  //     `,
-  //     [
-  //       loginData.userId,
-  //       loginData.username,
-  //       loginData.mobileNo,
-  //       loginData.password,
-  //       roleId,
-  //       loginData.isActive,
-  //       loginData.createdBy || null,
-  //       loginData.assignedBy || null,
-  //       loginData.relationshipType || null,
-  //     ],
-  //   );
-
-  //   console.log("========================================");
-  //   console.log("CREATE USER");
-  //   console.log("Role ID:", roleId);
-  //   console.log("========================================");
-
-  //   const infoResult = await client.query(
-  //     `
-  //     INSERT INTO user_info (
-  //       user_id,
-  //       first_name,
-  //       last_name,
-  //       email,
-  //       address,
-  //       city,
-  //       state,
-  //       pincode,
-  //       subscription,
-  //       mobile,
-  //       bank_account_no,
-  //       ifsc_code,
-  //       bank_holder_name,
-  //       bank_name,
-  //       contact_person_name,
-  //       contact_person_mobile,
-  //       referral_benefit
-  //     )
-  //     VALUES (
-  //       $1, $2, $3, $4, $5, $6, $7, $8,
-  //       $9, $10, $11, $12, $13, $14, $15, $16, $17
-  //     )
-  //     RETURNING *
-  //     `,
-  //     [
-  //       infoData.userId,
-  //       infoData.firstName,
-  //       infoData.lastName || null,
-  //       infoData.email || null,
-  //       infoData.address || null,
-  //       infoData.city || null,
-  //       infoData.state || null,
-  //       infoData.pincode || null,
-  //       infoData.subscription || null,
-  //       infoData.mobile || null,
-  //       infoData.bankAccountNumber || null,
-  //       infoData.ifscCode || null,
-  //       infoData.bankHolderName || null,
-  //       infoData.bankName || null,
-  //       infoData.contactPersonName || null,
-  //       infoData.contactPersonNumber || null,
-  //       infoData.referralBenefit ?? null,
-  //     ],
-  //   );
-
-  //   return {
-  //     login: loginResult.rows[0],
-  //     info: infoResult.rows[0],
-  //   };
-  // },
   // --------------------------------------------------
   // CREATE USER USING DATABASE FUNCTION
   // --------------------------------------------------
@@ -292,6 +212,31 @@ const AdminUser = {
 
     try {
       await client.query("BEGIN");
+      // Prevent concurrent hub assignments and activation
+      await client.query("SELECT pg_advisory_xact_lock(761234, 2)");
+
+      // Validate hub before reactivating a vendor
+      if (Number(isActive) === 1) {
+        const existingResult = await client.query(
+          `
+    SELECT
+        ul.role,
+        ui.hubid
+    FROM public.user_login ul
+    LEFT JOIN public.user_info ui
+        ON ui.user_id = ul.user_id
+    WHERE ul.user_id = $1
+    FOR UPDATE OF ul
+    `,
+          [userId],
+        );
+
+        const existingUser = existingResult.rows[0];
+
+        if (existingUser && Number(existingUser.role) === 3) {
+          await validateAvailableVendorHub(client, existingUser.hubid, userId);
+        }
+      }
 
       // Update user_login
       const result = await client.query(
@@ -360,90 +305,8 @@ const AdminUser = {
   // --------------------------------------------------
   // UPDATE USER
   // --------------------------------------------------
-  // async updateUser(client, userId, data) {
-  //   let roleId = null;
-  //   if (data.role) {
-  //     const roleResult = await client.query(
-  //       `
-  //       SELECT id
-  //       FROM lkp_user_roles
-  //       WHERE UPPER(TRIM(role_name)) = UPPER(TRIM($1))
-  //       LIMIT 1
-  //       `,
-  //       [data.role],
-  //     );
-
-  //     if (roleResult.rows.length === 0) {
-  //       throw new Error(`Role "${data.role}" not found in lkp_user_roles`);
-  //     }
-
-  //     roleId = roleResult.rows[0].id;
-  //   }
-
-  //   await client.query(
-  //     `
-  //     UPDATE user_login
-  //     SET
-  //       mobile_no = COALESCE($1, mobile_no),
-  //       role = COALESCE($2, role),
-  //       is_active = COALESCE($3, is_active)
-  //     WHERE user_id = $4
-  //     `,
-  //     [data.mobileNo, roleId, data.isActive, userId],
-  //   );
-
-  //   const infoResult = await client.query(
-  //     `
-  //     UPDATE user_info
-  //     SET
-  //       first_name = $1,
-  //       last_name = $2,
-  //       email = $3,
-  //       address = $4,
-  //       city = $5,
-  //       state = $6,
-  //       pincode = $7,
-  //       subscription = $8,
-  //       mobile = $9,
-  //       bank_account_no = $10,
-  //       ifsc_code = $11,
-  //       bank_holder_name = $12,
-  //       bank_name = $13,
-  //       contact_person_name = $14,
-  //       contact_person_mobile = $15,
-  //        is_active = COALESCE($16, is_active),
-  //     referral_benefit = COALESCE($17, referral_benefit)
-  //   WHERE user_id = $18
-  //       RETURNING *
-  //     `,
-  //     [
-  //       data.firstName,
-  //       data.lastName,
-  //       data.email,
-  //       data.address,
-  //       data.city,
-  //       data.state,
-  //       data.pincode,
-  //       data.subscription,
-  //       data.mobileNo,
-  //       data.bankAccountNumber,
-  //       data.ifscCode,
-  //       data.bankHolderName,
-  //       data.bankName,
-  //       data.contactPersonName,
-  //       data.contactPersonNumber,
-  //       data.isActive,
-  //       data.referralBenefit ?? null,
-  //       userId,
-  //     ],
-  //   );
-
-  //   return infoResult.rows[0] || null;
-  // },
-  // --------------------------------------------------
-  // UPDATE USER
-  // --------------------------------------------------
   async updateUser(client, userId, data) {
+    await client.query("SELECT pg_advisory_xact_lock(761234, 2)");
     // --------------------------------------------------
     // EXISTING ROLE VALIDATION
     // --------------------------------------------------
@@ -476,6 +339,7 @@ const AdminUser = {
       `
     SELECT
         ul.role,
+        ul.is_active,
         ui.hubid
     FROM public.user_login ul
     JOIN public.user_info ui
@@ -561,7 +425,13 @@ const AdminUser = {
       // Other roles do not require hub assignment
       assignedHubId = null;
     }
+    // Determine the final active status
+    const effectiveIsActive = Number(data.isActive ?? existingUser.is_active);
 
+    // Prevent duplicate active vendor hub assignments
+    if (effectiveRoleId === 3 && effectiveIsActive === 1) {
+      await validateAvailableVendorHub(client, assignedHubId, userId);
+    }
     // --------------------------------------------------
     // EXISTING USER LOGIN UPDATE
     // --------------------------------------------------

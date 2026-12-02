@@ -9,10 +9,7 @@ const getLatestOrderTrackingStatus = (history) => {
   return history[history.length - 1]?.new_status ?? null;
 };
 
-const getLatestOrderTrackingStatusForOrder = async (
-  client,
-  publicOrderId,
-) => {
+const getLatestOrderTrackingStatusForOrder = async (client, publicOrderId) => {
   const result = await client.query(
     `
     SELECT new_status
@@ -52,7 +49,7 @@ const recordOrderStatusTransition = async (
   }
 
   const nextStatus = allowed
-    ? normalizedRequestedStatus ?? previousStatus
+    ? (normalizedRequestedStatus ?? previousStatus)
     : previousStatus;
 
   const transitioned =
@@ -60,21 +57,71 @@ const recordOrderStatusTransition = async (
     normalizedRequestedStatus != null &&
     normalizeStatus(previousStatus) !== normalizedRequestedStatus;
 
+  // if (transitioned) {
+  //   await client.query(
+  //     `
+  //     INSERT INTO public.order_tracking
+  //       (order_id, previous_status, new_status, source, changed_by)
+  //     VALUES ($1, $2, $3, $4, $5)
+  //     `,
+  //     [
+  //       lockedOrder.order_id,
+  //       previousStatus,
+  //       normalizedRequestedStatus,
+  //       source,
+  //       changedBy == null ? null : String(changedBy),
+  //     ],
+  //   );
+  // }
   if (transitioned) {
-    await client.query(
-      `
+    const isVendorDelivery =
+      ["SELF", "VENDOR", "VENDOR_DELIVERY"].includes(
+        normalizeStatus(lockedOrder.delivery_method),
+      ) || normalizeStatus(source) === "VENDOR";
+
+    if (isVendorDelivery) {
+      // VENDOR DELIVERY - STORE IST
+      await client.query(
+        `
+      INSERT INTO public.order_tracking
+        (
+          order_id,
+          previous_status,
+          new_status,
+          source,
+          changed_by,
+          created_at
+        )
+      VALUES (
+        $1, $2, $3, $4, $5,
+        CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Kolkata'
+      )
+      `,
+        [
+          lockedOrder.order_id,
+          previousStatus,
+          normalizedRequestedStatus,
+          source,
+          changedBy == null ? null : String(changedBy),
+        ],
+      );
+    } else {
+      // EXISTING MANAGANUGA FLOW - UNCHANGED
+      await client.query(
+        `
       INSERT INTO public.order_tracking
         (order_id, previous_status, new_status, source, changed_by)
       VALUES ($1, $2, $3, $4, $5)
       `,
-      [
-        lockedOrder.order_id,
-        previousStatus,
-        normalizedRequestedStatus,
-        source,
-        changedBy == null ? null : String(changedBy),
-      ],
-    );
+        [
+          lockedOrder.order_id,
+          previousStatus,
+          normalizedRequestedStatus,
+          source,
+          changedBy == null ? null : String(changedBy),
+        ],
+      );
+    }
   }
 
   const orderWithTrackingStatus = { ...lockedOrder, status: nextStatus };

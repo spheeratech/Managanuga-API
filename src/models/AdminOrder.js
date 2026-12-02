@@ -4,251 +4,6 @@ const { generateMgoOrderId } = require("./Order");
 const { recordOrderStatusTransition } = require("./orderStatusTracking");
 
 /* --------------------------------
-   CREATE ADMIN ORDER
--------------------------------- */
-
-const createAdminOrder = async ({
-  user_id,
-  productId,
-  quantity = 1,
-  warehouse_id = null,
-  changed_by = null,
-}) => {
-  const client = await pool.connect();
-
-//   try {
-//     await client.query("BEGIN");
-
-//     // --------------------------------
-//     // GET CUSTOMER
-//     // --------------------------------
-
-//     const userResult = await client.query(
-//       `
-//       SELECT
-//         ul.user_id,
-//         ul.username,
-//         ul.mobile_no,
-//         ui.first_name,
-//         ui.last_name,
-//         ui.email,
-//         ui.address,
-//         ui.city,
-//         ui.state,
-//         ui.pincode
-//       FROM user_login ul
-//       LEFT JOIN user_info ui
-//         ON ul.user_id = ui.user_id
-//       WHERE ul.user_id = $1::varchar
-//       `,
-//       [String(user_id)],
-//     );
-
-//     if (userResult.rowCount === 0) {
-//       throw new Error("Customer not found");
-//     }
-
-//     const customer = userResult.rows[0];
-
-//     // --------------------------------
-//     // GET PRODUCT
-//     // --------------------------------
-
-//     const productResult = await client.query(
-//       `
-//       SELECT
-//         id,
-//         name,
-//         price,
-//         stock
-//       FROM lkp_public.lkp_products
-//       WHERE id = $1::integer
-//         AND is_active = 1
-//       FOR UPDATE
-//       `,
-//       [Number(productId)],
-//     );
-
-//     if (productResult.rowCount === 0) {
-//       throw new Error("Product not found");
-//     }
-
-//     const product = productResult.rows[0];
-
-//     // --------------------------------
-//     // VALIDATE QUANTITY
-//     // --------------------------------
-
-//     const orderQuantity = Number(quantity);
-
-//     if (!Number.isInteger(orderQuantity) || orderQuantity <= 0) {
-//       throw new Error("Quantity must be a positive number");
-//     }
-
-//     // --------------------------------
-//     // STOCK CHECK
-//     // --------------------------------
-
-    if (Number(product.stock) < orderQuantity) {
-      throw new Error(
-        `Insufficient stock. Available stock: ${product.stock}`,
-      );
-    }
-
-//     // --------------------------------
-//     // CALCULATE TOTAL
-//     // --------------------------------
-
-    const totalAmount = Number(product.price) * orderQuantity;
-
-    // --------------------------------
-    // GENERATE MGO ORDER ID
-    // Must execute inside the transaction.
-    // --------------------------------
-
-    const mgoOrderId = await generateMgoOrderId(client);
-
-//     // --------------------------------
-//     // CREATE ORDER
-//     // --------------------------------
-
-    const orderResult = await client.query(
-      `
-      INSERT INTO public.orders
-      (
-        user_id,
-        order_id,
-        actual_amount,
-        membership_discount,
-        wallet_claim,
-        delivery_charge,
-        item_id,
-        quantity,
-        unit_price,
-        payable_amount,
-        warehouse_id,
-        status,
-        payment_status,
-        is_active
-      )
-      VALUES
-      (
-        $1::varchar,
-        $2::varchar,
-        $3::numeric,
-        0,
-        0,
-        0,
-        $4::integer[],
-        $5::integer[],
-        $6::numeric[],
-        $3::numeric,
-        $7::integer,
-        'PLACED',
-        'PENDING',
-        1
-      )
-      RETURNING *
-      `,
-      [
-        String(user_id),
-        mgoOrderId,
-        totalAmount,
-        [Number(product.id)],
-        [orderQuantity],
-        [Number(product.price)],
-        warehouse_id === null ? null : Number(warehouse_id),
-      ],
-    );
-
-    const order = orderResult.rows[0];
-
-    // --------------------------------
-    // CREATE INITIAL TRACKING
-    // Use the public MGO order ID.
-    // --------------------------------
-
-    const initialTransition = await recordOrderStatusTransition(
-      client,
-      order,
-      "PLACED",
-      "ADMIN",
-      changed_by,
-    );
-    order.status = initialTransition.currentStatus;
-
-//     // --------------------------------
-//     // DEDUCT STOCK
-//     // --------------------------------
-
-    const stockUpdate = await client.query(
-      `
-      UPDATE lkp_products
-      SET stock = stock - $1::integer
-      WHERE id = $2::integer
-        AND is_active = 1
-        AND stock >= $1::integer
-      RETURNING id
-      `,
-      [orderQuantity, Number(product.id)],
-    );
-
-    if (!stockUpdate.rows[0]) {
-      throw new Error(
-        "Product stock changed; admin order was not created",
-      );
-    }
-
-//     // --------------------------------
-//     // COMMIT
-//     // --------------------------------
-
-//     await client.query("COMMIT");
-
-//     // --------------------------------
-//     // RETURN CREATED ORDER
-//     // --------------------------------
-
-//     return {
-//       ...order,
-
-//       customer: {
-//         user_id: customer.user_id,
-
-//         name:
-//           `${customer.first_name || ""} ${customer.last_name || ""}`.trim() ||
-//           customer.username,
-
-//         mobile_no: customer.mobile_no,
-//         email: customer.email,
-//         address: customer.address,
-//         city: customer.city,
-//         state: customer.state,
-//         pincode: customer.pincode,
-//       },
-
-      items: [
-        {
-          product_id: product.id,
-          product_name: product.name,
-          quantity: orderQuantity,
-          price: product.price,
-          subtotal: totalAmount,
-        },
-      ],
-    };
-  } catch (error) {
-    void logException(error);
-
-    await client.query("ROLLBACK");
-
-    throw error;
-  } finally {
-    client.release();
-  }
-};
-
-/* --------------------------------
    GET ALL ADMIN ORDERS
 -------------------------------- */
 const getAdminOrders = async (loggedInUserId) => {
@@ -286,6 +41,8 @@ const getAdminOrders = async (loggedInUserId) => {
       latest_status.new_status AS status,
       latest_status.new_status AS current_status,
       latest_status.new_status IS NOT NULL AS status_history_available,
+      COALESCE(vendor_history.status_history, '[]'::json)
+  AS status_history,
       o.admin_verified,
 o.admin_accepted,
       o.payment_status,
@@ -340,6 +97,23 @@ o.admin_accepted,
       ORDER BY ot.created_at DESC, ot.id DESC
       LIMIT 1
     ) latest_status ON TRUE
+LEFT JOIN LATERAL (
+  SELECT json_agg(
+    json_build_object(
+      'id', ot.id,
+      'previous_status', ot.previous_status,
+      'new_status', ot.new_status,
+      'source', ot.source,
+      'created_at', ot.created_at
+    )
+    ORDER BY ot.id ASC
+  ) AS status_history
+  FROM public.order_tracking ot
+  WHERE ot.order_id = o.order_id
+    AND UPPER(TRIM(COALESCE(o.delivery_method, '')))
+      IN ('SELF', 'VENDOR', 'VENDOR_DELIVERY')
+) vendor_history ON TRUE
+
 
     LEFT JOIN public.user_login ul
       ON CAST(o.user_id AS VARCHAR) = CAST(ul.user_id AS VARCHAR)
@@ -458,7 +232,9 @@ const getAdminOrderById = async (id) => {
     `
     SELECT
       o.*,
-
+      latest_status.new_status AS current_status,
+COALESCE(vendor_history.status_history, '[]'::json)
+  AS status_history,
       COALESCE(
         NULLIF(TRIM(ua.full_name), ''),
         NULLIF(
@@ -529,7 +305,22 @@ const getAdminOrderById = async (id) => {
     ORDER BY ot.created_at DESC, ot.id DESC
     LIMIT 1
     ) latest_status ON TRUE
-
+LEFT JOIN LATERAL (
+  SELECT json_agg(
+    json_build_object(
+      'id', ot.id,
+      'previous_status', ot.previous_status,
+      'new_status', ot.new_status,
+      'source', ot.source,
+      'created_at', ot.created_at
+    )
+    ORDER BY ot.id ASC
+  ) AS status_history
+  FROM public.order_tracking ot
+  WHERE ot.order_id = o.order_id
+    AND UPPER(TRIM(COALESCE(o.delivery_method, '')))
+      IN ('SELF', 'VENDOR', 'VENDOR_DELIVERY')
+) vendor_history ON TRUE
     WHERE o.id = $1::integer
     `,
     [Number(id)],
@@ -603,7 +394,7 @@ const updateAdminOrder = async (
 
     const existingResult = await client.query(
       `
-      SELECT id, order_id
+      SELECT id, order_id,delivery_method
       FROM public.orders
       WHERE id = $1::integer
       FOR UPDATE
@@ -618,11 +409,17 @@ const updateAdminOrder = async (
       return null;
     }
 
+    const isVendorDelivery = ["SELF", "VENDOR", "VENDOR_DELIVERY"].includes(
+      String(existingOrder.delivery_method || "")
+        .trim()
+        .toUpperCase(),
+    );
+
     const statusTransition = await recordOrderStatusTransition(
       client,
       existingOrder,
       status ?? null,
-      "ADMIN",
+      isVendorDelivery ? "VENDOR" : "ADMIN",
       changed_by,
     );
 
@@ -719,7 +516,8 @@ const verifyAdminOrder = async (
   id,
   {
     status = "PROCESSING",
-    delivery_method, changed_by = null,
+    delivery_method,
+    changed_by = null,
     tracking_number = null,
     courier_name = null,
     hubcode = null,
@@ -732,7 +530,7 @@ const verifyAdminOrder = async (
 
     const existingResult = await client.query(
       `
-      SELECT id, order_id, admin_verified, tracking_number
+      SELECT id, order_id, admin_verified, admin_accepted,tracking_number
       FROM public.orders
       WHERE id = $1::integer
       FOR UPDATE
@@ -747,21 +545,42 @@ const verifyAdminOrder = async (
       return null;
     }
 
+    // if (
+    //   existingOrder.admin_verified === true ||
+    //   existingOrder.tracking_number != null
+    // ) {
+    //   await client.query("ROLLBACK");
+    //   return null;
+    // }
     if (
       existingOrder.admin_verified === true ||
+      existingOrder.admin_accepted === true ||
       existingOrder.tracking_number != null
     ) {
       await client.query("ROLLBACK");
       return null;
     }
 
+    // const transition = await recordOrderStatusTransition(
+    //   client,
+    //   existingOrder,
+    //   status,
+    //   "ADMIN",
+    //   changed_by,
+    // );
     const transition = await recordOrderStatusTransition(
       client,
       existingOrder,
       status,
-      "ADMIN",
+      delivery_method === "SELF" ? "VENDOR" : "ADMIN",
       changed_by,
+      (previousStatus) => ["PLACED", "PENDING"].includes(previousStatus),
     );
+
+    if (!transition.allowed || !transition.transitioned) {
+      await client.query("ROLLBACK");
+      return null;
+    }
 
     const result = await client.query(
       `
@@ -804,10 +623,7 @@ const verifyAdminOrder = async (
    UPDATE SHIPMENT DETAILS
 -------------------------------- */
 
-const updateShipmentDetails = async (
-  id,
-  { tracking_number, courier_name },
-) => {
+const updateShipmentDetails = async (id, { tracking_number, courier_name }) => {
   const result = await pool.query(
     `
     WITH updated_order AS (
