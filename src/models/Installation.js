@@ -1,42 +1,29 @@
-
 const pool = require("../../db");
 
+// =====================================================
+// REGISTER INSTALLATION
+// =====================================================
 const registerInstallation = async (data) => {
   const result = await pool.query(
     `
-    INSERT INTO installation (
-      mobile_number,
-      device_id,
-      device_name,
-      os_type,
-      os_version,
-      app_version,
-      build_number,
-      status,
-      is_active,
-      last_seen_at,
-      installed_at,
-      fcm_token
+    SELECT *
+    FROM fun_mob_register_installation(
+      $1::uuid,
+      $2::boolean,
+      $3::varchar,
+      $4::varchar,
+      $5::varchar,
+      $6::varchar,
+      $7::varchar,
+      $8::varchar,
+      $9::varchar,
+      $10::text,
+      $11::integer
     )
-    VALUES ($1, $2, $3, $4, $5, $6, $7, 'INSTALLED', 1,
-            CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, $8)
-    ON CONFLICT (device_id)
-    DO UPDATE SET
-      mobile_number = EXCLUDED.mobile_number,
-      device_name = EXCLUDED.device_name,
-      os_type = EXCLUDED.os_type,
-      os_version = EXCLUDED.os_version,
-      app_version = EXCLUDED.app_version,
-      build_number = EXCLUDED.build_number,
-      status = 'INSTALLED',
-      is_active = 1,
-      last_seen_at = CURRENT_TIMESTAMP,
-      uninstalled_at = NULL,
-      fcm_token = EXCLUDED.fcm_token,
-      updated_at = CURRENT_TIMESTAMP
-    RETURNING *
     `,
     [
+      data.installation_id,
+      Boolean(data.is_app_generated),
       data.mobile_number,
       data.device_id,
       data.device_name,
@@ -45,33 +32,38 @@ const registerInstallation = async (data) => {
       data.app_version,
       data.build_number,
       data.fcm_token,
+      data.user_login_id,
     ],
   );
 
-  return result.rows[0];
+  return result.rows[0] || null;
 };
 
-const updateInstallation = async (deviceId, mobileNumber, data) => {
+// =====================================================
+// UPDATE INSTALLATION
+// =====================================================
+const updateInstallation = async (
+  installationId,
+  userLoginId,
+  data,
+) => {
   const result = await pool.query(
     `
-    UPDATE installation
-    SET
-      device_name = COALESCE($3, device_name),
-      os_type = COALESCE($4, os_type),
-      os_version = COALESCE($5, os_version),
-      app_version = COALESCE($6, app_version),
-      build_number = COALESCE($7, build_number),
-      fcm_token = COALESCE($8, fcm_token),
-      last_seen_at = CURRENT_TIMESTAMP,
-      updated_at = CURRENT_TIMESTAMP
-    WHERE device_id = $1
-      AND mobile_number = $2
-      AND is_active = 1
-    RETURNING *
+    SELECT *
+    FROM fun_mob_update_installation(
+      $1::uuid,
+      $2::integer,
+      $3::varchar,
+      $4::varchar,
+      $5::varchar,
+      $6::varchar,
+      $7::varchar,
+      $8::text
+    )
     `,
     [
-      deviceId,
-      mobileNumber,
+      installationId,
+      userLoginId,
       data.device_name ?? null,
       data.os_type ?? null,
       data.os_version ?? null,
@@ -84,13 +76,29 @@ const updateInstallation = async (deviceId, mobileNumber, data) => {
   return result.rows[0] || null;
 };
 
+// =====================================================
+// GET INSTALLATIONS BY USER LOGIN ID
+// =====================================================
+const getInstallationsByUserLoginId = async (userLoginId) => {
+  const result = await pool.query(
+    `
+    SELECT *
+    FROM fun_mob_get_installations_by_user_login_id($1::integer)
+    `,
+    [userLoginId],
+  );
+
+  return result.rows;
+};
+
+// =====================================================
+// GET INSTALLATIONS BY MOBILE
+// =====================================================
 const getInstallationsByMobile = async (mobileNumber) => {
   const result = await pool.query(
     `
     SELECT *
-    FROM installation
-    WHERE mobile_number = $1
-    ORDER BY last_seen_at DESC NULLS LAST
+    FROM fun_mob_get_installations_by_mobile($1::varchar)
     `,
     [mobileNumber],
   );
@@ -98,13 +106,14 @@ const getInstallationsByMobile = async (mobileNumber) => {
   return result.rows;
 };
 
+// =====================================================
+// GET ALL INSTALLATIONS
+// =====================================================
 const getAllInstallations = async (limit = 100, offset = 0) => {
   const result = await pool.query(
     `
     SELECT *
-    FROM installation
-    ORDER BY created_at DESC
-    LIMIT $1 OFFSET $2
+    FROM fun_mob_get_all_installations($1::integer, $2::integer)
     `,
     [limit, offset],
   );
@@ -112,33 +121,34 @@ const getAllInstallations = async (limit = 100, offset = 0) => {
   return result.rows;
 };
 
+// =====================================================
+// GET INSTALLATION BY ID
+// =====================================================
 const getInstallationById = async (id) => {
   const result = await pool.query(
-    `SELECT * FROM installation WHERE id = $1 LIMIT 1`,
+    `
+    SELECT *
+    FROM fun_mob_get_installation_by_id($1::bigint)
+    `,
     [id],
   );
 
   return result.rows[0] || null;
 };
 
+// =====================================================
+// UPDATE INSTALLATION STATUS
+// =====================================================
 const updateInstallationStatus = async (id, status) => {
-  const isActive = status === "INSTALLED" ? 1 : 0;
-
   const result = await pool.query(
     `
-    UPDATE installation
-    SET
-      status = $2,
-      is_active = $3,
-      uninstalled_at = CASE
-        WHEN $2 = 'UNINSTALLED' THEN CURRENT_TIMESTAMP
-        ELSE NULL
-      END,
-      updated_at = CURRENT_TIMESTAMP
-    WHERE id = $1
-    RETURNING *
+    SELECT *
+    FROM fun_mob_update_installation_status(
+      $1::bigint,
+      $2::varchar
+    )
     `,
-    [id, status, isActive],
+    [id, status],
   );
 
   return result.rows[0] || null;
@@ -147,6 +157,7 @@ const updateInstallationStatus = async (id, status) => {
 module.exports = {
   registerInstallation,
   updateInstallation,
+  getInstallationsByUserLoginId,
   getInstallationsByMobile,
   getAllInstallations,
   getInstallationById,

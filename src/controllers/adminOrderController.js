@@ -32,70 +32,10 @@ const logShiprocketAcceptance = async ({
 // const Warehouse = require("../models/Warehouse");
 const { sendSMS } = require("../services/smsService");
 const Notification = require("../models/Notification");
-const createAdminOrder = async (req, res) => {
-  try {
-    const { user_id, productId, quantity, warehouse_id } = req.body || {};
-
-    if (!user_id) {
-      return res.status(400).json({
-        success: false,
-        message: "user_id is required",
-      });
-    }
-
-    if (!productId) {
-      return res.status(400).json({
-        success: false,
-        message: "productId is required",
-      });
-    }
-
-    const order = await AdminOrder.createAdminOrder({
-      user_id,
-      productId,
-      quantity: quantity || 1,
-      warehouse_id: warehouse_id || null,
-    });
-
-    return res.status(201).json({
-      success: true,
-      message: "Admin order created successfully",
-      data: order,
-    });
-  } catch (error) {
-    void logException(error);
-    console.error("CREATE ADMIN ORDER ERROR:", error);
-
-    return res.status(500).json({
-      success: false,
-      message: error.message,
-    });
-  }
-};
 
 /* --------------------------------
    GET ALL ADMIN ORDERS
 -------------------------------- */
-
-// const getAdminOrders = async (req, res) => {
-//   try {
-//     const orders = await AdminOrder.getAdminOrders();
-
-//     return res.status(200).json({
-//       success: true,
-//       count: orders.length,
-//       data: orders,
-//     });
-//   } catch (error) {
-//     void logException(error);
-//     console.error("GET ADMIN ORDERS ERROR:", error);
-
-//     return res.status(500).json({
-//       success: false,
-//       message: error.message,
-//     });
-//   }
-// };
 const getAdminOrders = async (req, res) => {
   try {
     const loggedInUserId = String(req.authenticatedUser?.id || "").trim();
@@ -161,6 +101,7 @@ const getAdminOrderById = async (req, res) => {
 -------------------------------- */
 
 const updateAdminOrder = async (req, res) => {
+  console.log("ADMIN UPDATE CONTROLLER HIT", req.params.id, req.body);
   try {
     const { id } = req.params;
 
@@ -178,6 +119,7 @@ const updateAdminOrder = async (req, res) => {
       warehouse_id,
       tracking_number,
       courier_name,
+      changed_by: req.authenticatedUser?.id ?? null,
     });
 
     if (!order) {
@@ -195,64 +137,6 @@ const updateAdminOrder = async (req, res) => {
   } catch (error) {
     void logException(error);
     console.error("UPDATE ADMIN ORDER ERROR:", error);
-
-    return res.status(500).json({
-      success: false,
-      message: error.message,
-    });
-  }
-};
-
-/* --------------------------------
-   DELETE ADMIN ORDER
--------------------------------- */
-
-const deleteAdminOrder = async (req, res) => {
-  try {
-    const { id } = req.params;
-
-    const order = await AdminOrder.deleteAdminOrder(id);
-
-    if (!order) {
-      return res.status(404).json({
-        success: false,
-        message: "Order not found",
-      });
-    }
-
-    return res.status(200).json({
-      success: true,
-      message: "Order deleted successfully",
-      data: order,
-    });
-  } catch (error) {
-    void logException(error);
-    console.error("DELETE ADMIN ORDER ERROR:", error);
-
-    return res.status(500).json({
-      success: false,
-      message: error.message,
-    });
-  }
-};
-
-/* --------------------------------
-   DELETE ALL ADMIN ORDERS
--------------------------------- */
-
-const deleteAllAdminOrders = async (req, res) => {
-  try {
-    const deletedOrders = await AdminOrder.deleteAllAdminOrders();
-
-    return res.status(200).json({
-      success: true,
-      message: "All admin orders deleted successfully",
-      count: deletedOrders.length,
-      data: deletedOrders,
-    });
-  } catch (error) {
-    void logException(error);
-    console.error("DELETE ALL ADMIN ORDERS ERROR:", error);
 
     return res.status(500).json({
       success: false,
@@ -601,9 +485,18 @@ const verifyAdminOrder = async (req, res) => {
       }
     }
     // Accept only pending orders.
-    const existingStatus = String(existingOrder.status || "")
+    const existingStatus = String(existingOrder.current_status ?? "")
       .trim()
       .toUpperCase();
+
+    console.log("ORDER ACCEPTANCE VALIDATION:", {
+      id: existingOrder.id,
+      order_id: existingOrder.order_id,
+      current_status: existingStatus,
+      admin_verified: existingOrder.admin_verified,
+      admin_accepted: existingOrder.admin_accepted,
+      tracking_number: existingOrder.tracking_number,
+    });
 
     if (
       !["PLACED", "PENDING"].includes(existingStatus) ||
@@ -821,33 +714,15 @@ const verifyAdminOrder = async (req, res) => {
       delivery_method: existingOrder.delivery_method || null,
     });
 
-    // --------------------------------
-    // VERIFY / ACCEPT ORDER
-    // --------------------------------
-
-    // const order = await AdminOrder.verifyAdminOrder(id, {
-    //   status: status || "PROCESSING",
-    //   delivery_method,
-    // });
-
-    // if (!order) {
-    //   return res.status(404).json({
-    //     success: false,
-    //     message: "Order not found",
-    //   });
-    // }
-    // const requiresShiprocket =
-    //   String(delivery_method).toUpperCase() === "MANAGANUGA" &&
-    //   isShiprocketEnabled;
-
     let order = existingOrder;
 
     // SELF delivery only.
     // No packaging or Shiprocket shipment creation.
     if (delivery_method === "SELF") {
       order = await AdminOrder.verifyAdminOrder(id, {
-        status: "PROCESSING",
+        status: "ACCEPTED",
         delivery_method: "SELF",
+        changed_by: loggedInUserId,
       });
 
       if (!order) {
@@ -857,7 +732,6 @@ const verifyAdminOrder = async (req, res) => {
         });
       }
     }
-
     // --------------------------------
     // CREATE ORDER ACCEPTANCE NOTIFICATION FOR ADMIN
     // --------------------------------
@@ -905,9 +779,6 @@ const verifyAdminOrder = async (req, res) => {
       }
     };
 
-    // if (!requiresShiprocket) {
-    //   await sendAcceptanceNotification();
-    // }
     // --------------------------------
     // COMMON ORDER CONFIRMATION SMS
     // --------------------------------
@@ -978,28 +849,6 @@ const verifyAdminOrder = async (req, res) => {
     // --------------------------------
 
     if (String(delivery_method).toUpperCase() === "MANAGANUGA") {
-      // --------------------------------
-      // TEMPORARILY SKIP SHIPROCKET
-      // --------------------------------
-
-      // if (
-      //   String(delivery_method).toUpperCase() === "MANAGANUGA" &&
-      //   !isShiprocketEnabled
-      // ) {
-      //   console.log(
-      //     `SHIPROCKET DISABLED: Skipping shipment creation for order ${order.id}`,
-      //   );
-
-      //   return res.status(200).json({
-      //     success: true,
-      //     message:
-      //       "Order verified and accepted successfully. Shiprocket shipment creation is temporarily disabled.",
-      //     data: order,
-      //     shipment: null,
-      //     shipment_skipped: true,
-      //   });
-      // }
-      // console.log(`Creating Xpressbees shipment for order ${order.id}`);
       console.log(`Creating Shiprocket shipment for order ${order.id}`);
       acceptanceStage = "CUSTOMER_VALIDATION";
       if (!existingOrder.customer_name) {
@@ -1059,63 +908,6 @@ const verifyAdminOrder = async (req, res) => {
         hubPincode: shiprocketHub.pincode,
         pickupLocation,
       });
-      //     acceptanceStage = "HUB_ASSIGNMENT";
-      //     const hub = await findActiveHubForPincode(existingOrder.pincode);
-
-      //     const hubUpdateResult = await pool.query(
-      //       `
-      // UPDATE public.orders
-      // SET hubcode = $1
-      // WHERE id = $2
-      // RETURNING hubcode
-      // `,
-      //       [hub.id, order.id],
-      //     );
-
-      //     if (hubUpdateResult.rowCount === 0) {
-      //       throw new Error(`Could not save hubcode for order ${order.id}`);
-      //     }
-
-      //     console.log("ORDER HUBCODE SAVED:", {
-      //       orderId: order.id,
-      //       hubcode: hubUpdateResult.rows[0].hubcode,
-      //     });
-      //     await logShiprocketAcceptance({
-      //       orderId: order.id,
-      //       operation: "HUB_ASSIGNMENT",
-      //       stage: "HUBCODE_SAVED",
-      //       success: true,
-      //       details: {
-      //         hubcode: hubUpdateResult.rows[0].hubcode,
-      //         hub_pincode: String(hub.pincode),
-      //       },
-      //     });
-      //     // Find the registered Shiprocket pickup location using
-      //     // const pickupLocation = await shiprocketService.getPickupLocationByPincode(
-      //     //   hub.pincode,
-      //     // );
-      //     acceptanceStage = "PICKUP_LOCATION_SELECTION";
-
-      //     const pickupLocation = await shiprocketService.getPickupLocationByPincode(
-      //       hub.pincode,
-      //     );
-
-      //     await logShiprocketAcceptance({
-      //       orderId: order.id,
-      //       operation: "PICKUP_LOCATION_SELECTION",
-      //       stage: "PICKUP_LOCATION_MATCHED",
-      //       success: true,
-      //       details: {
-      //         hubcode: hub.id,
-      //         hub_pincode: String(hub.pincode),
-      //         pickup_location: pickupLocation,
-      //       },
-      //     });
-      //     console.log("SELECTED HUB AND SHIPROCKET PICKUP LOCATION:", {
-      //       hubId: hub.id,
-      //       hubPincode: hub.pincode,
-      //       pickupLocation,
-      //     });
 
       // Shiprocket requires the exact registered pickup-location name.
       const warehouse = {
@@ -1167,10 +959,6 @@ const verifyAdminOrder = async (req, res) => {
         },
       };
 
-      // let shipment;
-
-      // try {
-      //   console.log("CALLING shiprocketService.createShipment()");
       let shipment;
 
       acceptanceStage = "SHIPMENT_CREATION";
@@ -1396,36 +1184,6 @@ const verifyAdminOrder = async (req, res) => {
       // Send admin notification only after successful acceptance.
       await sendAcceptanceNotification();
 
-      // Send order-confirmation SMS only after AWB verification.
-      // try {
-      //   const customerPhone = existingOrder.customer_phone;
-
-      //   if (customerPhone) {
-      //     const confirmationMessage =
-      //       `ManaGanuga: Order ${order.id} confirmed successfully. ` +
-      //       `AWB: ${awbNumber}. Thank you for shopping with us.`;
-
-      //     await sendSMS(
-      //       String(customerPhone),
-      //       confirmationMessage,
-      //       process.env.SMS_ORDER_CONFIRMED_TEMPLATE_ID,
-      //     );
-
-      //     console.log(
-      //       `ORDER CONFIRMATION SMS SENT: Order ${order.id}, AWB ${awbNumber}`,
-      //     );
-      //   } else {
-      //     console.warn(
-      //       `ORDER CONFIRMATION SMS SKIPPED: No mobile number for order ${order.id}`,
-      //     );
-      //   }
-      // } catch (smsError) {
-      //   void logException(smsError);
-      //   console.error(
-      //     `ORDER CONFIRMATION SMS FAILED FOR ORDER ${order.id}:`,
-      //     smsError.message,
-      //   );
-      // }
       // Send customer SMS after successful Shiprocket acceptance.
       await sendOrderConfirmationSMS();
 
@@ -1655,6 +1413,20 @@ const getShiprocketTracking = async (req, res) => {
       trackingError.includes("SHIPMENT HAS BEEN CANCELLED") ||
       trackingError.includes("SHIPMENT HAS BEEN CANCELED");
 
+    const shiprocketTrackingStatus = String(
+      shipment.current_status ||
+        trackingData.shipment_status ||
+        trackingData.track_status ||
+        "",
+    )
+      .trim()
+      .toUpperCase();
+
+    const isShiprocketDelivered =
+      !isShiprocketCancelled &&
+      (["COMPLETED", "DELIVERED"].includes(shiprocketOrderStatusText) ||
+        ["COMPLETED", "DELIVERED"].includes(shiprocketTrackingStatus));
+
     // Update the ManaGanuga database order status.
     let updatedOrderStatus = order.status;
     if (isShiprocketCancelled) {
@@ -1721,6 +1493,25 @@ const getShiprocketTracking = async (req, res) => {
           },
         });
       }
+    } else if (isShiprocketDelivered) {
+      const updatedOrder = await AdminOrder.updateShiprocketDelivered(order.id);
+
+      if (updatedOrder) {
+        updatedOrderStatus = updatedOrder.status;
+
+        console.log("SHIPROCKET DELIVERY SYNCED TO DATABASE:", {
+          orderId: updatedOrder.id,
+          status: updatedOrder.status,
+        });
+      } else {
+        console.warn(
+          "SHIPROCKET DELIVERY DETECTED, BUT DATABASE STATUS WAS NOT UPDATED:",
+          {
+            orderId: order.id,
+            existingStatus: order.status,
+          },
+        );
+      }
     }
 
     return res.status(200).json({
@@ -1751,6 +1542,8 @@ const getShiprocketTracking = async (req, res) => {
         tracking_error: trackingData.error || null,
 
         cancellation_detected: isShiprocketCancelled,
+
+        delivery_detected: isShiprocketDelivered,
 
         order_status: updatedOrderStatus,
 
@@ -1826,13 +1619,10 @@ const saveOrderPackages = async (req, res) => {
 };
 
 module.exports = {
-  // createAdminOrder,
   getAdminOrders,
   getAdminOrderById,
   updateAdminOrder,
   getShiprocketTracking,
-  // deleteAdminOrder,
-  // deleteAllAdminOrders,
   verifyAdminOrder,
   saveOrderPackages,
 };

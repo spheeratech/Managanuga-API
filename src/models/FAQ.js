@@ -1,7 +1,7 @@
 const pool = require("../../db");
 const https = require("https");
 const http = require("http");
-const {PDFParse} = require("pdf-parse");
+const { PDFParse } = require("pdf-parse");
 
 const downloadPDF = (url) => {
   return new Promise((resolve, reject) => {
@@ -21,9 +21,7 @@ const downloadPDF = (url) => {
 
         if (response.statusCode !== 200) {
           reject(
-            new Error(
-              `Failed to download PDF. Status: ${response.statusCode}`
-            )
+            new Error(`Failed to download PDF. Status: ${response.statusCode}`),
           );
           return;
         }
@@ -62,9 +60,7 @@ const parseFAQText = (text) => {
 
     const answerStart = match.index + match[0].length;
     const answerEnd =
-      i + 1 < matches.length
-        ? matches[i + 1].index
-        : cleanedText.length;
+      i + 1 < matches.length ? matches[i + 1].index : cleanedText.length;
 
     const answer = cleanedText
       .slice(answerStart, answerEnd)
@@ -91,23 +87,10 @@ const FAQ = {
 
     const result = await pool.query(
       `
-      SELECT
-        id,
-        role,
-        document_type,
-        document_link,
-        is_active,
-        created_at,
-        updated_at,
-        created_by
-      FROM faqs
-      WHERE role = $1
-        AND document_type = 'FAQS'
-        AND is_active = 1
-      ORDER BY id ASC
-      LIMIT 1
-      `,
-      [normalizedRole]
+  SELECT *
+  FROM public.fun_mob_get_faq_by_role($1)
+  `,
+      [normalizedRole],
     );
 
     const faq = result.rows[0];
@@ -118,18 +101,17 @@ const FAQ = {
 
     const pdfBuffer = await downloadPDF(faq.document_link);
 
-const parser = new PDFParse({data: pdfBuffer});
-const pdfData = await parser.getText();
-await parser.destroy();
+    const parser = new PDFParse({ data: pdfBuffer });
+    const pdfData = await parser.getText();
+    await parser.destroy();
 
-const documentText = pdfData.text.trim();
-const faqItems = parseFAQText(documentText);
+    const documentText = pdfData.text.trim();
+    const faqItems = parseFAQText(documentText);
 
-return {
-  ...faq,
-  faqs: faqItems,
-};
- 
+    return {
+      ...faq,
+      faqs: faqItems,
+    };
   },
 };
 

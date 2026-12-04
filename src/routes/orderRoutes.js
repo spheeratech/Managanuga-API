@@ -20,13 +20,21 @@ router.post(
 
 router.get("/", getOrders);
 
-router.get("/:id/track", trackOrder);
+router.get(
+  "/:id/track",
+  requireAuthenticatedRole(["CUSTOMER", "USER"], "user_id", false),
+  trackOrder
+);
 
 router.get("/:id", getOrderById);
 
 router.get("/:id/items", getOrderItems);
 
-router.put("/:id", updateOrder);
+router.put(
+  "/:id",
+  requireAuthenticatedRole(["VENDOR"], "user_id", false),
+  updateOrder
+);
 
 router.delete("/:id", deleteOrder);
 

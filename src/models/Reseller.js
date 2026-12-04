@@ -1,4 +1,3 @@
-
 const pool = require("../../db");
 
 /*
@@ -14,16 +13,10 @@ const getCustomers = async (userId) => {
    */
   const roleResult = await pool.query(
     `
-    SELECT
-      user_id,
-      role
-    FROM user_login
-    WHERE
-      user_id = $1
-      AND is_active = 1
-    LIMIT 1;
-    `,
-    [cleanUserId]
+  SELECT *
+  FROM public.fun_mob_get_customers_user_role($1);
+  `,
+    [cleanUserId],
   );
 
   const currentUser = roleResult.rows[0];
@@ -49,7 +42,7 @@ const getCustomers = async (userId) => {
       SELECT *
       FROM public.get_customers_by_referalid($1);
       `,
-      [cleanUserId]
+      [cleanUserId],
     );
 
     return result.rows;
@@ -59,52 +52,18 @@ const getCustomers = async (userId) => {
    * ============================================================
    * VENDOR CUSTOMERS — ROLE 3
    * ============================================================
-   *
    * Customer relationship:
    * user_login.assigned_by = vendor.user_id
-   *
    * Uses payable_amount from orders, avoiding references to
    * nonexistent columns items_cost and total_amount.
    */
   if (Number(currentUser.role) === 3) {
     const result = await pool.query(
       `
-      SELECT
-        ul.user_id,
-        ul.username,
-        ul.mobile_no,
-        ur.role_name AS role,
-
-        COUNT(o.id)::INTEGER AS total_orders,
-
-        COALESCE(
-          SUM(COALESCE(o.payable_amount, 0)),
-          0
-        ) AS total_paid_amount
-
-      FROM public.user_login ul
-
-      LEFT JOIN public.orders o
-        ON o.user_id = ul.user_id
-
-      LEFT JOIN public.lkp_user_roles ur
-        ON ur.id = ul.role
-
-      WHERE
-        ul.assigned_by = $1
-        AND ul.role IN (5, 6)
-        AND ul.is_active = 1
-
-      GROUP BY
-        ul.user_id,
-        ul.username,
-        ul.mobile_no,
-        ur.role_name
-
-      ORDER BY
-        ul.username ASC;
-      `,
-      [cleanUserId]
+    SELECT *
+    FROM public.fun_mob_get_vendor_customers($1);
+    `,
+      [cleanUserId],
     );
 
     return result.rows;
@@ -124,33 +83,10 @@ const getCustomers = async (userId) => {
 const getBenefits = async (userId) => {
   const result = await pool.query(
     `
-    SELECT
-      wt.id,
-      NULLIF(
-        substring(wt.description FROM 'membership_id=([^;]+)'),
-        ''
-      )::INTEGER AS membership_id,
-      wt.benefited_by AS customer_id,
-      wt.user_id AS beneficiary_id,
-      'RESELLER' AS beneficiary_role,
-      wt.benefit_percentage AS benefit_percent,
-      wt.benefit_amount,
-      'CREDITED' AS status,
-      wt.created_at
-    FROM public.wallet_transactions wt
-    WHERE wt.user_id = $1
-      AND wt.transaction_type = 'CREDIT'
-      AND wt.benefit_type IN (
-        'REFERRAL',
-        'MEMBERSHIP_COMMISSION'
-      )
-      AND wt.status = 'COMPLETED'
-      AND wt.is_active = 1
-    ORDER BY
-      wt.created_at DESC,
-      wt.id DESC;
+    SELECT *
+    FROM public.fun_mob_get_reseller_benefits($1);
     `,
-    [String(userId).trim()]
+    [String(userId).trim()],
   );
 
   return result.rows;
@@ -164,36 +100,10 @@ const getBenefits = async (userId) => {
 const getProfile = async (userId) => {
   const result = await pool.query(
     `
-    SELECT
-      ui.user_id,
-      ui.first_name,
-      ui.last_name,
-      ui.email,
-      ui.mobile,
-      ui.address,
-      ui.city,
-      ui.state,
-      ui.pincode,
-      ui.contact_person_name,
-      ui.contact_person_mobile,
-      ui.bank_account_no,
-      ui.ifsc_code,
-      ui.bank_name,
-      ui.bank_holder_name
-
-    FROM public.user_login ul
-
-    INNER JOIN public.user_info ui
-      ON ui.user_id = ul.user_id
-
-    WHERE
-      ul.user_id = $1
-      AND ul.role = 4
-      AND ul.is_active = 1
-
-    LIMIT 1;
+    SELECT *
+    FROM public.fun_mob_get_reseller_profile($1);
     `,
-    [String(userId).trim()]
+    [String(userId).trim()],
   );
 
   return result.rows[0] || null;

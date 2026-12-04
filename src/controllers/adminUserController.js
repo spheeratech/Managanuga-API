@@ -460,6 +460,16 @@ const createUser = async (req, res) => {
     // ROLLBACK
     // --------------------------------------------------
     await client.query("ROLLBACK");
+    // Prevent duplicate active vendor hub assignment
+    if (
+      error.code === "23505" &&
+      error.message === "This hub is already assigned to another active vendor"
+    ) {
+      return res.status(409).json({
+        success: false,
+        message: error.message,
+      });
+    }
     if (
       error.code === "P0001" &&
       [
@@ -615,7 +625,13 @@ const updateUserStatus = async (req, res) => {
   } catch (error) {
     void logException(error);
     console.error("Update user status error:", error);
-
+    // Handle vendor hub conflict during reactivation
+    if ([400, 409].includes(error.statusCode)) {
+      return res.status(error.statusCode).json({
+        success: false,
+        message: error.message,
+      });
+    }
     return res.status(500).json({
       success: false,
       message: "Failed to update user status",
@@ -833,18 +849,7 @@ const updateUser = async (req, res) => {
       message: "User profile updated successfully",
       data: updatedUser,
     });
-    // } catch (error) {
-    //   void logException(error);
-    //   await client.query("ROLLBACK");
-    //   console.error("Update user error:", error);
-    //   return res.status(500).json({
-    //     success: false,
-    //     message: "Failed to update user",
-    //     error: error.message,
-    //   });
-    // } finally {
-    //   client.release();
-    // }
+
   } catch (error) {
     void logException(error);
 
@@ -852,9 +857,10 @@ const updateUser = async (req, res) => {
 
     console.error("Update user error:", error);
 
-    // ADDED: Handle invalid vendor hub selection
-    if (error.statusCode === 400) {
-      return res.status(400).json({
+  
+    // Handle invalid or already assigned vendor hub
+    if ([400, 409].includes(error.statusCode)) {
+      return res.status(error.statusCode).json({
         success: false,
         message: error.message,
       });
@@ -940,8 +946,6 @@ const deleteUser = async (req, res) => {
 
 module.exports = {
   createUser,
-  // getAllUsers,
-  // getUsersByVendorId,
   getUsersByUserId,
   updateUserStatus,
   loginUser,

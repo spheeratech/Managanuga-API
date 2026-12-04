@@ -1,242 +1,25 @@
 const pool = require("../../db");
 
-// Get all products
-
-
+// 1.  Get all products
 const getProducts = async () => {
-  const result = await pool.query(`
-    SELECT
-      p.*,
-
-      -- Default variant price and ID
-      COALESCE(dv.price, p.price) AS price,
-      dv.id AS variant_id,
-      dv.size AS variant_size,
-      dv.stock AS default_variant_stock,
-
-      -- Aggregate stock across all active variants
-      CASE
-        WHEN dv.id IS NOT NULL
-          THEN COALESCE(vd.total_stock, 0)
-        ELSE p.stock
-      END AS stock,
-
-      -- Variant availability
-      (dv.id IS NOT NULL) AS has_variants,
-
-      CASE
-        WHEN dv.id IS NOT NULL
-          THEN NOT COALESCE(vd.has_available_variant, FALSE)
-        ELSE COALESCE(p.stock, 0) <= 0
-      END AS is_out_of_stock,
-
-      -- All active variants, including out-of-stock variants
-      COALESCE(vd.variants, '[]'::json) AS variants,
-
-      -- Category information
-      c.name AS category_name,
-      c.description AS category_description,
-      p.category_id AS category_id,
-
-      -- Average product rating
-      COALESCE(
-        (
-          SELECT ROUND(AVG(pr.rating)::numeric, 1)
-          FROM product_reviews pr
-          WHERE pr.product_id = p.id
-        ),
-        0
-      ) AS average_rating,
-
-      -- Product images
-      COALESCE(
-        (
-          SELECT json_agg(
-            json_build_object(
-              'id', ai.id,
-              'image_name', ai.image_name,
-              'url', ai.url,
-              'format', ai.format
-            )
-            ORDER BY ai.id
-          )
-          FROM app_images ai
-          WHERE ai.product_id = p.id
-            AND ai.image_type = 'PRODUCT_IMAGE'
-            AND ai.is_active = 1
-        ),
-        '[]'::json
-      ) AS images,
-
-      -- Additional product views
-      COALESCE(
-        (
-          SELECT json_agg(
-            json_build_object(
-              'id', ai.id,
-              'image_name', ai.image_name,
-              'url', ai.url,
-              'format', ai.format
-            )
-            ORDER BY ai.id
-          )
-          FROM app_images ai
-          WHERE ai.product_id = p.id
-            AND ai.image_type = 'PRODUCT_VIEW'
-            AND ai.is_active = 1
-        ),
-        '[]'::json
-      ) AS product_views
-
-    FROM public.lkp_products p
-
-    LEFT JOIN public.lkp_categories c
-      ON c.id = p.category_id
-
-    -- Select default variant: prefer 1L
-    LEFT JOIN LATERAL (
-      SELECT
-        pv.id,
-        pv.size,
-        pv.price,
-        pv.stock
-      FROM product_variants pv
-      WHERE pv.product_id = p.id
-        AND pv.is_active = 1
-
-ORDER BY
-  CASE
-    WHEN LOWER(REPLACE(TRIM(pv.size), ' ', '')) = '1l'
-    THEN 0
-    ELSE 1
-  END,
-  CASE
-    WHEN COALESCE(pv.stock, 0) > 0 THEN 0
-    ELSE 1
-  END,
-  CASE
-    WHEN LOWER(pv.size) ~ '^[0-9]+([.][0-9]+)?[[:space:]]*(kg|l)$'
-      THEN
-        CASE
-          WHEN LOWER(pv.size) LIKE '%kg'
-            THEN CAST(REGEXP_REPLACE(LOWER(pv.size), '[^0-9.]', '', 'g') AS NUMERIC) * 1000
-          ELSE CAST(REGEXP_REPLACE(LOWER(pv.size), '[^0-9.]', '', 'g') AS NUMERIC) * 1000
-        END
-    WHEN LOWER(pv.size) ~ '^[0-9]+([.][0-9]+)?[[:space:]]*(g|ml)$'
-      THEN CAST(REGEXP_REPLACE(LOWER(pv.size), '[^0-9.]', '', 'g') AS NUMERIC)
-    ELSE 0
-  END DESC,
-  pv.id
-
-      LIMIT 1
-    ) dv ON TRUE
-
-    -- Return all active variants and aggregate stock
-    LEFT JOIN LATERAL (
-      SELECT
-        json_agg(
-          json_build_object(
-            'id', pv.id,
-            'size', pv.size,
-            'price', pv.price,
-            'stock', pv.stock,
-            'is_available', COALESCE(pv.stock, 0) > 0
-          )
-          ORDER BY
-            CASE
-              WHEN LOWER(REPLACE(TRIM(pv.size), ' ', '')) = '1l'
-              THEN 0
-              ELSE 1
-            END,
-            pv.id
-        ) AS variants,
-
-        SUM(GREATEST(COALESCE(pv.stock, 0), 0))::integer
-          AS total_stock,
-
-        BOOL_OR(COALESCE(pv.stock, 0) > 0)
-          AS has_available_variant
-
-      FROM product_variants pv
-      WHERE pv.product_id = p.id
-        AND pv.is_active = 1
-    ) vd ON TRUE
-
-    ORDER BY
-      p.display_order ASC NULLS LAST,
-      p.id ASC
-  `);
+  const result = await pool.query(
+    `SELECT * FROM public.fun_util_get_products()`,
+  );
 
   return result.rows;
 };
 
-
-
-// Get product by ID
+// 2. Get product by ID
 const getProductById = async (id) => {
   const result = await pool.query(
-    `
-    SELECT
-      p.*,
-
-      -- Category information
-      c.name AS category_name,
-      c.description AS category_description,
-      p.category_id AS category_id,
-
-      -- Product images
-      COALESCE(
-        (
-          SELECT json_agg(
-            json_build_object(
-              'id', ai.id,
-              'image_name', ai.image_name,
-              'url', ai.url,
-              'format', ai.format
-            )
-            ORDER BY ai.id
-          )
-          FROM app_images ai
-          WHERE ai.product_id = p.id
-            AND ai.image_type = 'PRODUCT_IMAGE'
-            AND ai.is_active = 1
-        ),
-        '[]'::json
-      ) AS images,
-
-      -- Additional product views
-      COALESCE(
-        (
-          SELECT json_agg(
-            json_build_object(
-              'id', ai.id,
-              'image_name', ai.image_name,
-              'url', ai.url,
-              'format', ai.format
-            )
-            ORDER BY ai.id
-          )
-          FROM app_images ai
-          WHERE ai.product_id = p.id
-            AND ai.image_type = 'PRODUCT_VIEW'
-            AND ai.is_active = 1
-        ),
-        '[]'::json
-      ) AS product_views
-
-    FROM public.lkp_products p
-    LEFT JOIN public.lkp_categories c
-      ON c.id = p.category_id
-
-    WHERE p.id = $1
-    `,
-    [id]
+    `SELECT * FROM public.fun_util_get_product_by_id($1)`,
+    [id],
   );
 
   return result.rows[0];
 };
 
-
+// 3. Create product
 const createProduct = async (productData) => {
   const allowedFields = [
     "name",
@@ -266,21 +49,19 @@ const createProduct = async (productData) => {
     throw new Error("Product name is required");
   }
 
-  const columns = fields.join(", ");
-  const placeholders = fields.map((_, index) => `$${index + 1}`).join(", ");
-  const values = fields.map((field) => productData[field]);
+  const filteredData = Object.fromEntries(
+    fields.map((field) => [field, productData[field]]),
+  );
 
-  const query = `
-    INSERT INTO lkp_products (${columns})
-    VALUES (${placeholders})
-    RETURNING id;
-  `;
-
-  const result = await pool.query(query, values);
+  const result = await pool.query(
+    `SELECT * FROM public.fun_web_create_product($1)`,
+    [JSON.stringify(filteredData)],
+  );
 
   return getProductById(result.rows[0].id);
 };
 
+// 4. Update product
 const updateProduct = async (id, data) => {
   const allowedFields = [
     "name",
@@ -317,21 +98,14 @@ const updateProduct = async (id, data) => {
     return true;
   });
 
-  const setClause = fields
-    .map((field, index) => `${field} = $${index + 1}`)
-    .concat("updated_at = CURRENT_TIMESTAMP")
-    .join(", ");
+  const filteredData = Object.fromEntries(
+    fields.map((field) => [field, data[field]]),
+  );
 
-  const values = [...fields.map((field) => data[field]), id];
-
-  const query = `
-    UPDATE lkp_products
-    SET ${setClause}
-    WHERE id = $${fields.length + 1}
-    RETURNING id;
-  `;
-
-  const result = await pool.query(query, values);
+  const result = await pool.query(
+    `SELECT * FROM public.fun_web_update_product($1, $2)`,
+    [id, JSON.stringify(filteredData)],
+  );
 
   if (result.rows.length === 0) {
     return null;
@@ -340,14 +114,16 @@ const updateProduct = async (id, data) => {
   return getProductById(id);
 };
 
+// 5. Delete product
 const deleteProduct = async (id) => {
   const result = await pool.query(
-    "DELETE FROM lkp_products WHERE id = $1 RETURNING *",
+    `SELECT * FROM public.fun_web_delete_product($1)`,
     [id],
   );
 
   return result.rows[0];
 };
+
 module.exports = {
   getProducts,
   getProductById,

@@ -16,6 +16,7 @@ const {
   deleteSubscriptionPlan,
   assignSubscriptionToCustomer,
   getAdminSubscriptionPlans,
+  updateSubscriptionPlan,
 } = require("../controllers/subscriptionController");
 
 router.get("/plans", getSubscriptionPlans);
@@ -23,7 +24,7 @@ router.get("/my-membership", getMyMembership);
 router.get(
   "/my-membership-wallet",
   requireAuthenticatedRole(["CUSTOMER", "USER"], "userId", true),
-  getMembershipWallet
+  getMembershipWallet,
 );
 router.put("/accept-terms", acceptSubscriptionTerms);
 router.post("/create-order", createSubscriptionOrder);
@@ -37,4 +38,5 @@ router.put(
   "/admin/customer/:userId/subscription",
   assignSubscriptionToCustomer,
 );
+router.put("/admin/plans/:planId", updateSubscriptionPlan);
 module.exports = router;

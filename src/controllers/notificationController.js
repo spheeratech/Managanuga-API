@@ -1,4 +1,3 @@
-
 const { logException } = require("../utils/exceptionLogger.js");
 const pool = require("../../db");
 const Notification = require("../models/Notification");
@@ -19,10 +18,7 @@ const getNotifications = async (req, res) => {
       });
     }
 
-    const notifications =
-      await Notification.getUserNotifications(
-        userId
-      );
+    const notifications = await Notification.getUserNotifications(userId);
 
     res.status(200).json({
       success: true,
@@ -30,10 +26,7 @@ const getNotifications = async (req, res) => {
     });
   } catch (error) {
     void logException(error);
-    console.error(
-      "Get Notifications Error:",
-      error
-    );
+    console.error("Get Notifications Error:", error);
 
     res.status(500).json({
       success: false,
@@ -57,10 +50,7 @@ const getUnreadCount = async (req, res) => {
       });
     }
 
-    const count =
-      await Notification.getUnreadCount(
-        userId
-      );
+    const count = await Notification.getUnreadCount(userId);
 
     res.status(200).json({
       success: true,
@@ -68,10 +58,7 @@ const getUnreadCount = async (req, res) => {
     });
   } catch (error) {
     void logException(error);
-    console.error(
-      "Get Unread Count Error:",
-      error
-    );
+    console.error("Get Unread Count Error:", error);
 
     res.status(500).json({
       success: false,
@@ -96,11 +83,7 @@ const markAsRead = async (req, res) => {
       });
     }
 
-    const notification =
-      await Notification.markAsRead(
-        id,
-        userId
-      );
+    const notification = await Notification.markAsRead(id, userId);
 
     if (!notification) {
       return res.status(404).json({
@@ -115,10 +98,7 @@ const markAsRead = async (req, res) => {
     });
   } catch (error) {
     void logException(error);
-    console.error(
-      "Mark Notification Read Error:",
-      error
-    );
+    console.error("Mark Notification Read Error:", error);
 
     res.status(500).json({
       success: false,
@@ -142,9 +122,7 @@ const markAllAsRead = async (req, res) => {
       });
     }
 
-    await Notification.markAllAsRead(
-      userId
-    );
+    await Notification.markAllAsRead(userId);
 
     res.status(200).json({
       success: true,
@@ -152,10 +130,7 @@ const markAllAsRead = async (req, res) => {
     });
   } catch (error) {
     void logException(error);
-    console.error(
-      "Mark All Notifications Read Error:",
-      error
-    );
+    console.error("Mark All Notifications Read Error:", error);
 
     res.status(500).json({
       success: false,
@@ -168,99 +143,68 @@ const markAllAsRead = async (req, res) => {
 // CREATE TEST NOTIFICATION + PUSH
 // =====================================================
 
-const createTestNotification = async (
-  req,
-  res
-) => {
+const createTestNotification = async (req, res) => {
   try {
-    const {
-      userId,
-      title,
-      message,
-      type,
-      referenceId,
-    } = req.body;
+    const { userId, title, message, type, referenceId } = req.body;
 
     if (!userId || !title || !message) {
       return res.status(400).json({
         success: false,
-        message:
-          "userId, title and message are required",
+        message: "userId, title and message are required",
       });
     }
 
     // Save notification in database
-    const notification =
-      await Notification.createNotification({
-        userId,
-        title,
-        message,
-        type: type || "GENERAL",
-        referenceId:
-          referenceId || null,
-      });
+    const notification = await Notification.createNotification({
+      userId,
+      title,
+      message,
+      type: type || "GENERAL",
+      referenceId: referenceId || null,
+    });
 
     // Get user's FCM token
     const result = await pool.query(
       `
-      SELECT
-        user_id,
-        fcm_token
-      FROM user_login
-      WHERE user_id = $1
-      LIMIT 1
-      `,
-      [userId]
+  SELECT * FROM public.fun_util_get_user_fcm_token($1)
+  `,
+      [userId],
     );
 
     const user = result.rows[0];
 
-    console.log(
-      "👤 Notification User:",
-      user
-    );
+    console.log("👤 Notification User:", user);
 
     if (!user?.fcm_token) {
       return res.status(400).json({
         success: false,
-        message:
-          "User does not have an FCM token",
+        message: "User does not have an FCM token",
         notification,
       });
     }
 
     // Send push notification
-    const fcmResponse =
-      await sendPushNotification({
-        fcmToken: user.fcm_token,
-        title,
-        body: message,
-        data: {
-          notificationId:
-            notification.id,
-          type:
-            type || "GENERAL",
-        },
-      });
+    const fcmResponse = await sendPushNotification({
+      fcmToken: user.fcm_token,
+      title,
+      body: message,
+      data: {
+        notificationId: notification.id,
+        type: type || "GENERAL",
+      },
+    });
 
-    console.log(
-      "🔥 REAL PUSH SENT:",
-      fcmResponse
-    );
+    console.log("🔥 REAL PUSH SENT:", fcmResponse);
 
     res.status(201).json({
       success: true,
-      message:
-        "Notification created and push sent",
+      message: "Notification created and push sent",
       notification,
       fcmResponse,
     });
   } catch (error) {
     void logException(error);
-    console.error(
-      "❌ Create/Send Notification Error:",
-      error
-    );
+    console.error("❌ Create/Send Notification Error:", error);
 
     res.status(500).json({
       success: false,
@@ -273,46 +217,27 @@ const createTestNotification = async (
 // SEND TEST PUSH ONLY
 // =====================================================
 
-const sendTestPushNotification = async (
-  req,
-  res
-) => {
+const sendTestPushNotification = async (req, res) => {
   try {
-    const {
-      userId,
-      title,
-      message,
-    } = req.body;
+    const { userId, title, message } = req.body;
 
     if (!userId || !title || !message) {
       return res.status(400).json({
         success: false,
-        message:
-          "userId, title and message are required",
+        message: "userId, title and message are required",
       });
     }
 
     const result = await pool.query(
       `
-      SELECT
-        user_id,
-        username,
-        mobile_no,
-        role,
-        fcm_token
-      FROM user_login
-      WHERE user_id = $1
-      LIMIT 1
-      `,
-      [userId]
+  SELECT * FROM public.fun_util_get_test_push_user($1)
+  `,
+      [userId],
     );
 
     const user = result.rows[0];
 
-    console.log(
-      "👤 Notification User:",
-      user
-    );
+    console.log("👤 Notification User:", user);
 
     if (!user) {
       return res.status(404).json({
@@ -324,39 +249,30 @@ const sendTestPushNotification = async (
     if (!user.fcm_token) {
       return res.status(400).json({
         success: false,
-        message:
-          "User does not have an FCM token",
+        message: "User does not have an FCM token",
       });
     }
 
-    const firebaseResponse =
-      await sendPushNotification({
-        fcmToken: user.fcm_token,
-        title,
-        body: message,
-        data: {
-          userId: user.user_id,
-          type: "TEST",
-        },
-      });
+    const firebaseResponse = await sendPushNotification({
+      fcmToken: user.fcm_token,
+      title,
+      body: message,
+      data: {
+        userId: user.user_id,
+        type: "TEST",
+      },
+    });
 
-    console.log(
-      "🔥 TEST PUSH SENT:",
-      firebaseResponse
-    );
+    console.log("🔥 TEST PUSH SENT:", firebaseResponse);
 
     res.status(200).json({
       success: true,
-      message:
-        "Push notification sent successfully",
+      message: "Push notification sent successfully",
       firebaseResponse,
     });
   } catch (error) {
     void logException(error);
-    console.error(
-      "❌ Send Test Push Error:",
-      error
-    );
+    console.error("❌ Send Test Push Error:", error);
 
     res.status(500).json({
       success: false,

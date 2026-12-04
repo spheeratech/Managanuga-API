@@ -3,32 +3,17 @@ const pool = require("../../db");
 const getActiveEventPoster = async () => {
   // Permanently deactivate expired posters
   await pool.query(`
-    UPDATE event_posters
-    SET is_active = 0
-    WHERE ended_at <= NOW()
-      AND is_active = 1
+    SELECT public.fun_util_deactivate_expired_event_posters()
   `);
 
   // Get the latest active poster
   const result = await pool.query(`
-   SELECT
-  id,
-  event_name,
-  event_description,
-  image_url,
-  created_at,
-  ended_at,
-  is_active
-FROM event_posters
-    WHERE is_active = 1
-      AND created_at <= NOW()
-      AND ended_at > NOW()
-    ORDER BY created_at DESC
-    LIMIT 1
+    SELECT * FROM public.fun_mob_get_active_event_poster()
   `);
 
   return result.rows[0] || null;
 };
+
 const createEventPoster = async (
   imageUrl,
   endedAt,
@@ -39,52 +24,23 @@ const createEventPoster = async (
 ) => {
   const result = await pool.query(
     `
-    INSERT INTO event_posters (
-      image_url,
-      ended_at,
-      is_active,
-      event_name,
-      event_description,
-      created_by
+    SELECT * FROM public.fun_web_create_event_poster(
+      $1, $2, $3, $4, $5, $6
     )
-    VALUES ($1, $2, $3, $4, $5, $6)
-    RETURNING
-      id,
-      image_url,
-      event_name,
-      event_description,
-      created_at,
-      ended_at,
-      is_active,
-      created_by
     `,
     [imageUrl, endedAt, isActive, eventName, eventDescription, createdBy],
   );
 
   return result.rows[0];
 };
+
 const getAllEventPosters = async () => {
   await pool.query(`
-    UPDATE event_posters
-    SET is_active = 0
-    WHERE ended_at <= NOW()
-      AND is_active = 1
+    SELECT public.fun_util_deactivate_expired_event_posters()
   `);
 
   const result = await pool.query(`
-    SELECT
-      id,
-      event_name,
-      event_description,
-      image_url,
-      created_at,
-      ended_at,
-      is_active,
-      created_by,
-      updated_at,
-      updated_by
-    FROM event_posters
-    ORDER BY created_at DESC
+    SELECT * FROM public.fun_web_get_all_event_posters()
   `);
 
   return result.rows;
@@ -101,17 +57,9 @@ const updateEventPoster = async (
 ) => {
   const result = await pool.query(
     `
-    UPDATE event_posters
-    SET
-      event_name = $1,
-      event_description = $2,
-      image_url = COALESCE($3, image_url),
-      ended_at = $4,
-      is_active = $5,
-      updated_by = $6,
-      updated_at = NOW()
-    WHERE id = $7
-    RETURNING *
+    SELECT * FROM public.fun_web_update_event_poster(
+      $1, $2, $3, $4, $5, $6, $7
+    )
     `,
     [eventName, eventDescription, imageUrl, endedAt, isActive, updatedBy, id],
   );
@@ -121,17 +69,12 @@ const updateEventPoster = async (
 
 const deleteEventPoster = async (id) => {
   const result = await pool.query(
-    `
-    DELETE FROM event_posters
-    WHERE id = $1
-    RETURNING id, image_url
-    `,
+    `SELECT * FROM public.fun_web_delete_event_poster($1)`,
     [id],
   );
 
   return result.rows[0] || null;
 };
-
 
 module.exports = {
   getActiveEventPoster,

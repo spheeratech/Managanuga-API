@@ -18,7 +18,7 @@ router.post(
 );
 
 router.put(
-  "/:deviceId",
+  "/:installationId",
   requireAuthenticatedRole(["CUSTOMER", "USER"], "user_id", false),
   installationController.updateMyInstallation,
 );

@@ -1,5 +1,8 @@
 const { logException } = require("../utils/exceptionLogger.js");
 const Order = require("../models/Order");
+const {
+  getLatestOrderTrackingStatus,
+} = require("../models/orderStatusTracking");
 const Notification = require("../models/Notification");
 const { sendOrderConfirmation } = require("../services/whatsappService");
 const AdminOrder = require("../models/AdminOrder");
@@ -254,9 +257,18 @@ const getOrderById = async (req, res) => {
       });
     }
 
+    const statusHistory = await Order.getOrderStatusHistory(order.order_id);
+    const currentStatus = getLatestOrderTrackingStatus(statusHistory);
+
     res.json({
       success: true,
-      data: order,
+      data: {
+        ...order,
+        status: currentStatus,
+        current_status: currentStatus,
+        status_history: statusHistory,
+        status_history_available: statusHistory.length > 0,
+      },
     });
   } catch (error) {
     void logException(error);
@@ -295,7 +307,12 @@ const getOrderItems = async (req, res) => {
 
 const updateOrder = async (req, res) => {
   try {
-    const order = await Order.updateOrder(req.params.id, req.body.status);
+    const order = await Order.updateOrder(
+  req.params.id,
+  req.body.status,
+  req.authenticatedUser.id,
+  "VENDOR"
+);
 
     res.json({
       success: true,
@@ -333,54 +350,25 @@ const deleteOrder = async (req, res) => {
   }
 };
 
+
 /* --------------------------------
    TRACK ORDER
 -------------------------------- */
 
-// const trackOrder = async (req, res) => {
-//   try {
-//     const { id } = req.params;
-
-//     const order = await Order.getOrderById(id);
-
-//     if (!order) {
-//       return res.status(404).json({
-//         success: false,
-//         message: "Order not found",
-//       });
-//     }
-
-//     if (!order.tracking_number) {
-//       return res.status(400).json({
-//         success: false,
-//         message: "Tracking number not available",
-//       });
-//     }
-//     const tracking = await shiprocketService.trackShipment(
-//       order.tracking_number,
-//       order.id,
-//     );
-
-//     res.json(tracking);
-//   } catch (err) {
-//     void logException(err);
-//     console.error("Tracking Error:", err.response?.data || err.message);
-
-//     res.status(500).json({
-//       success: false,
-//       message: err.response?.data || err.message,
-//     });
-//   }
-// };
-/* --------------------------------
-   TRACK ORDER
--------------------------------- */
 
 const trackOrder = async (req, res) => {
   try {
     const { id } = req.params;
+    const userId = req.authenticatedUser?.id;
 
-    const order = await Order.getOrderById(id);
+    if (!userId) {
+      return res.status(401).json({
+        success: false,
+        message: "Authentication required",
+      });
+    }
+
+    const order = await Order.getOrderByIdForUser(id, userId);
 
     if (!order) {
       return res.status(404).json({
@@ -389,156 +377,93 @@ const trackOrder = async (req, res) => {
       });
     }
 
-    // if (!order.tracking_number) {
-    //   return res.status(400).json({
-    //     success: false,
-    //     message: "Tracking number not available",
-    //   });
-    // }
-
-    // // Fetch actual Shiprocket tracking information.
-    // const tracking = await shiprocketService.trackShipment(
-    //   order.tracking_number,
-    //   order.id,
-    // );
-
-    // // --------------------------------
-    // // SYNC ACTUAL SHIPROCKET STATUS
-    // // --------------------------------
-
-    // const deliveryMethod = String(order.delivery_method || "")
-    //   .trim()
-    //   .toUpperCase()
-    //   .replace(/[\s-]+/g, "_");
-
-    // const isManaGanuga = ["MANAGANUGA", "MANA_GANUGA"].includes(deliveryMethod);
-    // --------------------------------
-    // IDENTIFY ORDER DELIVERY METHOD
-    // --------------------------------
-
     const deliveryMethod = String(order.delivery_method || "")
       .trim()
       .toUpperCase()
       .replace(/[\s-]+/g, "_");
 
-    const isManaGanuga = ["MANAGANUGA", "MANA_GANUGA"].includes(deliveryMethod);
+    const statusHistory = await Order.getOrderStatusHistory(order.order_id);
+    const currentStatus = getLatestOrderTrackingStatus(statusHistory);
 
-    const isVendorDelivery = ["SELF", "VENDOR", "VENDOR_DELIVERY"].includes(
-      deliveryMethod,
-    );
+    const orderInfo = {
+      id: order.id,
+      order_id: order.order_id,
+      status: currentStatus,
+      current_status: currentStatus,
+      status_history_available: statusHistory.length > 0,
+      delivery_method: order.delivery_method || null,
+      tracking_number: order.tracking_number || null,
+      courier_name: order.courier_name || null,
+      created_at: order.created_at,
+    };
 
     // --------------------------------
-    // VENDOR DELIVERY - LOCAL TRACKING
+    // MANAGANUGA / SHIPROCKET DELIVERY
     // --------------------------------
 
-    if (isVendorDelivery) {
+    if (["MANAGANUGA", "MANA_GANUGA"].includes(deliveryMethod)) {
+
+      // Admin assigned ManaGanuga, but AWB is not assigned yet.
+      if (!order.tracking_number) {
+        return res.json({
+          success: true,
+          tracking_method: "SHIPROCKET",
+          tracking_available: false,
+          message: "Shipment tracking will be available once the AWB is assigned",
+          order: orderInfo,
+          timeline: statusHistory,
+          status_history: statusHistory,
+          tracking: null,
+        });
+      }
+
+      const tracking = await shiprocketService.trackShipment(
+        order.tracking_number,
+        order.id
+      );
+
       return res.json({
         success: true,
-        message: "Vendor delivery status fetched successfully",
-        data: {
-          order_id: order.id,
-          order_number: order.order_id,
-          hubcode: order.hubcode,
-          delivery_method: deliveryMethod,
-          status: order.status,
-          tracking_number: null,
-        },
+        tracking_method: "SHIPROCKET",
+        tracking_available: true,
+        order: orderInfo,
+        timeline: statusHistory,
+        status_history: statusHistory,
+        tracking,
       });
     }
 
     // --------------------------------
-    // PENDING OR UNKNOWN DELIVERY METHOD
+    // VENDOR DELIVERY
     // --------------------------------
 
-    if (!isManaGanuga) {
-      return res.status(400).json({
-        success: false,
-        message: "Shipment tracking is not available for this order.",
+    if (["SELF", "VENDOR", "VENDOR_DELIVERY"].includes(deliveryMethod)) {
+      return res.json({
+        success: true,
+        tracking_method: "VENDOR",
+        tracking_available: true,
+        order: orderInfo,
+        timeline: statusHistory,
+        status_history: statusHistory,
+        message: "Order status is managed by the vendor",
       });
     }
 
     // --------------------------------
-    // MANAGANUGA - SHIPROCKET TRACKING
+    // NOT YET VERIFIED / NOT ASSIGNED
     // --------------------------------
 
-    if (!String(order.tracking_number || "").trim()) {
-      return res.status(400).json({
-        success: false,
-        message: "Tracking number not available",
-      });
-    }
+    return res.json({
+      success: true,
+      tracking_method: "PENDING",
+      tracking_available: false,
+      message: "Order is awaiting verification and delivery assignment",
+      order: orderInfo,
+      timeline: statusHistory,
+      status_history: statusHistory,
+      tracking: null,
+    });
 
-    // Only MANAGANUGA orders reach this section.
-    const tracking = await shiprocketService.trackShipment(
-      order.tracking_number,
-      order.id,
-    );
-
-    // --------------------------------
-    // SYNC ACTUAL SHIPROCKET STATUS
-    // --------------------------------
-    if (isManaGanuga) {
-      try {
-        const shipmentStatus = shiprocketService.extractShiprocketStatus(
-          tracking,
-          order.tracking_number,
-        );
-
-        if (shipmentStatus && shipmentStatus.status !== order.status) {
-          const updatedOrder = await AdminOrder.updateShiprocketOrderStatus(
-            order.id,
-            order.tracking_number,
-            shipmentStatus.status,
-            order.status,
-          );
-
-          if (updatedOrder) {
-            await shiprocketService.saveShiprocketLog({
-              order_id: String(order.id),
-              operation: "ORDER_STATUS_SYNC",
-              awb_code: String(order.tracking_number),
-
-              response_payload: {
-                source: "CUSTOMER_TRACKING",
-                previous_status: order.status,
-                updated_status: updatedOrder.status,
-                shiprocket_status: shipmentStatus.status,
-                shiprocket_status_code: shipmentStatus.status_code,
-              },
-
-              is_success: true,
-            });
-
-            console.log("SHIPROCKET ORDER STATUS UPDATED:", {
-              order_id: order.id,
-              previous_status: order.status,
-              updated_status: updatedOrder.status,
-            });
-          }
-        }
-      } catch (syncError) {
-        void logException(syncError);
-
-        await shiprocketService.saveShiprocketLog({
-          order_id: String(order.id),
-          operation: "ORDER_STATUS_SYNC",
-          awb_code: String(order.tracking_number),
-
-          response_payload: {
-            source: "CUSTOMER_TRACKING",
-            previous_status: order.status,
-          },
-
-          is_success: false,
-          error_message: "Shiprocket order status synchronization failed",
-        });
-
-        console.error("SHIPROCKET STATUS SYNC FAILED:", syncError.message);
-      }
-    }
-
-    // Preserve existing mobile app response format.
-    return res.json(tracking);
   } catch (err) {
     void logException(err);
 
@@ -546,10 +471,12 @@ const trackOrder = async (req, res) => {
 
     return res.status(500).json({
       success: false,
-      message: err.response?.data || err.message,
+      message: "Unable to retrieve order tracking",
     });
   }
 };
+
+
 
 module.exports = {
   createOrder,
