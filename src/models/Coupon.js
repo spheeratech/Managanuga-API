@@ -1,25 +1,24 @@
 
 const pool = require("../../db");
 
+// =====================================================
+// 1. FIND COUPON BY CODE
+// =====================================================
+
 const findByCode = async (couponCode) => {
   const result = await pool.query(
     `
-    SELECT
-      coupon_id,
-      coupon_name,
-      coupon_code,
-      coupon_eligible,
-      coupon_percentage,
-      is_active
-    FROM coupons
-    WHERE UPPER(TRIM(coupon_code)) = UPPER(TRIM($1))
-    LIMIT 1
+    SELECT public.fun_mob_coupon_find_by_code($1) AS result
     `,
     [couponCode]
   );
 
-  return result.rows[0] || null;
+  return result.rows[0]?.result ?? null;
 };
+
+// =====================================================
+// 2. CHECK SUCCESSFUL COUPON USE
+// =====================================================
 
 const hasSuccessfulUseForUser = async ({
   userId,
@@ -33,26 +32,23 @@ const hasSuccessfulUseForUser = async ({
 
   const result = await client.query(
     `
-    SELECT EXISTS (
-      SELECT 1
-      FROM coupon_transactions ct
-      INNER JOIN user_login ul
-        ON ul.id = ct.user_id
-      WHERE ul.user_id = $1
-        AND ct.coupon_id = $2
-        AND ct.status = 'APPLIED'
-        AND ct.is_active = 1
-        AND (
-          $3::bigint IS NULL
-          OR ct.payment_id IS DISTINCT FROM $3::bigint
-        )
+    SELECT public.fun_mob_coupon_has_successful_use(
+      $1, $2, $3
     ) AS has_used_coupon
     `,
-    [String(userId).trim(), couponId, excludePaymentId]
+    [
+      String(userId).trim(),
+      couponId,
+      excludePaymentId,
+    ]
   );
 
   return result.rows[0].has_used_coupon;
 };
+
+// =====================================================
+// 3. CREATE COUPON TRANSACTION
+// =====================================================
 
 const createTransaction = async (
   {
@@ -67,101 +63,63 @@ const createTransaction = async (
   },
   client = pool
 ) => {
-  const existing = await client.query(
-    `
-    SELECT *
-    FROM coupon_transactions
-    WHERE payment_id = $1
-      AND coupon_id = $2
-    LIMIT 1
-    `,
-    [paymentId, couponId]
-  );
+  try {
+    const result = await client.query(
+      `
+      SELECT public.fun_mob_coupon_create_transaction(
+        $1, $2, $3, $4, $5, $6, $7, $8
+      ) AS result
+      `,
+      [
+        transactionId,
+        userId,
+        orderId,
+        paymentId,
+        couponId,
+        status,
+        createdBy,
+        updatedBy,
+      ]
+    );
 
-  if (existing.rows.length > 0) {
-    return existing.rows[0];
+    return result.rows[0]?.result ?? null;
+  } catch (error) {
+    if (
+      error.message &&
+      error.message.includes("COUPON_ALREADY_USED")
+    ) {
+      const couponError = new Error(
+        "You have already used this coupon"
+      );
+
+      couponError.code = "COUPON_ALREADY_USED";
+
+      throw couponError;
+    }
+
+    throw error;
   }
-
-  const result = await client.query(
-    `
-    INSERT INTO coupon_transactions (
-      transaction_id,
-      user_id,
-      order_id,
-      payment_id,
-      coupon_id,
-      status,
-      created_at,
-      updated_at,
-      created_by,
-      updated_by,
-      is_active
-    )
-    VALUES (
-      $1, $2, $3, $4, $5, $6,
-      CURRENT_TIMESTAMP, CURRENT_TIMESTAMP,
-      $7, $8, 1
-    )
-    ON CONFLICT DO NOTHING
-    RETURNING *
-    `,
-    [
-      transactionId,
-      userId,
-      orderId,
-      paymentId,
-      couponId,
-      status,
-      createdBy,
-      updatedBy,
-    ]
-  );
-
-  if (result.rows[0]) {
-    return result.rows[0];
-  }
-
-  const paymentTransaction = await client.query(
-    `
-    SELECT *
-    FROM coupon_transactions
-    WHERE payment_id = $1
-      AND coupon_id = $2
-    LIMIT 1
-    `,
-    [paymentId, couponId]
-  );
-
-  if (paymentTransaction.rows[0]) {
-    return paymentTransaction.rows[0];
-  }
-
-  const error = new Error("You have already used this coupon");
-  error.code = "COUPON_ALREADY_USED";
-  throw error;
 };
 
-
+// =====================================================
+// 4. GET AVAILABLE COUPONS
+// =====================================================
 
 const findAvailableForUser = async (userId) => {
   const result = await pool.query(
     `
-    SELECT
-      c.coupon_id,
-      c.coupon_name,
-      c.coupon_code,
-      c.coupon_eligible,
-      c.coupon_percentage
-    FROM coupons c
-    WHERE c.is_active = 1
-    ORDER BY c.coupon_percentage DESC
-    `
+    SELECT public.fun_mob_coupon_find_available_for_user($1)
+      AS result
+    `,
+    [userId ? String(userId).trim() : null]
   );
 
-  return result.rows;
+  return result.rows[0]?.result ?? [];
 };
 
-
+// =====================================================
+// EXPORTS
+// =====================================================
 
 module.exports = {
   findByCode,

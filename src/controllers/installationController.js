@@ -1,16 +1,20 @@
 
+const crypto = require("crypto");
 const { logException } = require("../utils/exceptionLogger.js");
 const Installation = require("../models/Installation");
 const pool = require("../../db");
 
-const getAuthenticatedMobile = async (authenticatedUser) => {
+const UUID_REGEX =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+const getAuthenticatedAccount = async (authenticatedUser) => {
   const userId = String(authenticatedUser?.id || "").trim();
 
   if (!userId) return null;
 
   const result = await pool.query(
     `
-    SELECT mobile_no
+    SELECT id, mobile_no
     FROM user_login
     WHERE user_id = $1
       AND is_active = 1
@@ -19,23 +23,47 @@ const getAuthenticatedMobile = async (authenticatedUser) => {
     [userId],
   );
 
-  return result.rows[0]?.mobile_no || null;
+  return result.rows[0] || null;
+};
+
+// Backward compatibility for app versions that don't send installation_id.
+const createLegacyInstallationId = (deviceId) => {
+  const hash = crypto
+    .createHash("sha256")
+    .update(`managanuga-installation:${deviceId}`)
+    .digest();
+
+  const bytes = Buffer.from(hash.subarray(0, 16));
+
+  bytes[6] = (bytes[6] & 0x0f) | 0x50;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+
+  const hex = bytes.toString("hex");
+
+  return [
+    hex.slice(0, 8),
+    hex.slice(8, 12),
+    hex.slice(12, 16),
+    hex.slice(16, 20),
+    hex.slice(20, 32),
+  ].join("-");
 };
 
 const registerInstallation = async (req, res, next) => {
   try {
-    const mobileNumber = await getAuthenticatedMobile(
+    const account = await getAuthenticatedAccount(
       req.authenticatedUser,
     );
 
-    if (!mobileNumber) {
+    if (!account) {
       return res.status(404).json({
         success: false,
-        message: "Registered mobile number not found.",
+        message: "Registered account not found.",
       });
     }
 
     const {
+      installation_id,
       device_id,
       device_name,
       os_type,
@@ -62,8 +90,32 @@ const registerInstallation = async (req, res, next) => {
       });
     }
 
+    const suppliedInstallationId = String(
+      installation_id || "",
+    ).trim();
+
+    if (
+      suppliedInstallationId &&
+      !UUID_REGEX.test(suppliedInstallationId)
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Valid installation_id is required.",
+      });
+    }
+
+    const installationId =
+      suppliedInstallationId ||
+      createLegacyInstallationId(deviceId);
+
     const installation = await Installation.registerInstallation({
-      mobile_number: mobileNumber,
+      installation_id: installationId,
+      installation_id_is_app_generated: Boolean(
+        suppliedInstallationId,
+      ),
+      is_app_generated: Boolean(suppliedInstallationId),
+      user_login_id: account.id,
+      mobile_number: account.mobile_no,
       device_id: deviceId,
       device_name: device_name || null,
       os_type: osType,
@@ -86,23 +138,25 @@ const registerInstallation = async (req, res, next) => {
 
 const updateMyInstallation = async (req, res, next) => {
   try {
-    const mobileNumber = await getAuthenticatedMobile(
+    const account = await getAuthenticatedAccount(
       req.authenticatedUser,
     );
 
-    if (!mobileNumber) {
+    if (!account) {
       return res.status(404).json({
         success: false,
-        message: "Registered mobile number not found.",
+        message: "Registered account not found.",
       });
     }
 
-    const deviceId = String(req.params.deviceId || "").trim();
+    const installationId = String(
+      req.params.installationId || req.params.deviceId || "",
+    ).trim();
 
-    if (!deviceId) {
+    if (!installationId) {
       return res.status(400).json({
         success: false,
-        message: "Valid device ID is required.",
+        message: "Valid installation ID is required.",
       });
     }
 
@@ -119,8 +173,8 @@ const updateMyInstallation = async (req, res, next) => {
     }
 
     const installation = await Installation.updateInstallation(
-      deviceId,
-      mobileNumber,
+      installationId,
+      account.id,
       {
         device_name: req.body.device_name,
         os_type: req.body.os_type
@@ -153,19 +207,19 @@ const updateMyInstallation = async (req, res, next) => {
 
 const getMyInstallations = async (req, res, next) => {
   try {
-    const mobileNumber = await getAuthenticatedMobile(
+    const account = await getAuthenticatedAccount(
       req.authenticatedUser,
     );
 
-    if (!mobileNumber) {
+    if (!account) {
       return res.status(404).json({
         success: false,
-        message: "Registered mobile number not found.",
+        message: "Registered account not found.",
       });
     }
 
     const installations =
-      await Installation.getInstallationsByMobile(mobileNumber);
+      await Installation.getInstallationsByUserLoginId(account.id);
 
     return res.status(200).json({
       success: true,

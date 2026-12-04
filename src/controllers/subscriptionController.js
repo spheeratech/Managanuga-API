@@ -910,5 +910,5 @@ module.exports = {
   toggleSubscriptionPlanStatus,
   deleteSubscriptionPlan,
   validateReferralCode,
-  getMembershipWallet,
+  getMembershipWallet
 };
