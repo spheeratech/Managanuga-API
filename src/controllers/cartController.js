@@ -6,14 +6,17 @@ const Cart = require("../models/Cart");
 // =====================================================
 // ADD ITEM
 // =====================================================
+// =====================================================
+// ADD ITEM
+// =====================================================
 const addItem = async (req, res) => {
   try {
     const {
-  user_id,
-  item_id,
-  quantity,
-  variant_id,
-} = req.body;
+      user_id,
+      item_id,
+      quantity,
+      variant_id,
+    } = req.body;
 
     if (!user_id || !item_id) {
       return res.status(400).json({
@@ -33,14 +36,15 @@ const addItem = async (req, res) => {
       });
     }
 
-    const item = await Cart.addItem({
+    // Pass arguments in the order expected by Cart.addItem()
+    const item = await Cart.addItem(
       user_id,
       item_id,
       quantity,
-      variant_id,
-    }); 
+      variant_id
+    );
 
-    res.status(201).json({
+    return res.status(201).json({
       success: true,
       message: "Item added successfully",
       data: item,
@@ -50,7 +54,7 @@ const addItem = async (req, res) => {
     void logException(error);
     console.error("ADD CART ITEM ERROR:", error);
 
-    res.status(500).json({
+    return res.status(500).json({
       success: false,
       message: error.message,
     });
