@@ -10,16 +10,9 @@ const createNotification = async ({
 }) => {
   const result = await pool.query(
     `
-    INSERT INTO inapp_notifications
-    (
-      user_id,
-      title,
-      message,
-      type,
-      reference_id
+    SELECT * FROM public.fun_util_create_notification(
+      $1, $2, $3, $4, $5
     )
-    VALUES ($1, $2, $3, $4, $5)
-    RETURNING *;
     `,
     [userId, title, message, type, referenceId],
   );
@@ -31,10 +24,7 @@ const createNotification = async ({
 const getUserNotifications = async (userId) => {
   const result = await pool.query(
     `
-    SELECT *
-    FROM inapp_notifications
-    WHERE user_id = $1
-    ORDER BY created_at DESC
+    SELECT * FROM public.fun_util_get_user_notifications($1)
     `,
     [userId],
   );
@@ -46,10 +36,7 @@ const getUserNotifications = async (userId) => {
 const getUnreadCount = async (userId) => {
   const result = await pool.query(
     `
-    SELECT COUNT(*)::INTEGER AS count
-    FROM inapp_notifications
-    WHERE user_id = $1
-      AND is_read = FALSE
+    SELECT * FROM public.fun_util_get_unread_notification_count($1)
     `,
     [userId],
   );
@@ -61,12 +48,7 @@ const getUnreadCount = async (userId) => {
 const markAsRead = async (notificationId, userId) => {
   const result = await pool.query(
     `
-    UPDATE inapp_notifications
-    SET is_read = TRUE,
-     is_active = 0
-    WHERE id = $1
-      AND user_id = $2
-    RETURNING *;
+    SELECT * FROM public.fun_util_mark_notification_as_read($1, $2)
     `,
     [notificationId, userId],
   );
@@ -78,12 +60,7 @@ const markAsRead = async (notificationId, userId) => {
 const markAllAsRead = async (userId) => {
   const result = await pool.query(
     `
-    UPDATE inapp_notifications
-    SET is_read = TRUE,
-     is_active = 0
-    WHERE user_id = $1
-      AND is_read = FALSE
-    RETURNING *;
+    SELECT * FROM public.fun_util_mark_all_notifications_as_read($1)
     `,
     [userId],
   );
@@ -100,11 +77,8 @@ const notifySuperAdmins = async ({
 }) => {
   try {
     const result = await pool.query(`
-      SELECT user_id, fcm_token
-      FROM user_login
-      WHERE role = 1
-        AND is_active = 1
-    `);
+  SELECT * FROM public.fun_util_get_active_super_admins()
+`);
 
     console.log("SUPER_ADMIN QUERY ROW COUNT:", result.rows.length);
     console.log("SUPER_ADMIN QUERY RESULTS:", result.rows);

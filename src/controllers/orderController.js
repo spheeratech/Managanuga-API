@@ -350,45 +350,7 @@ const deleteOrder = async (req, res) => {
   }
 };
 
-/* --------------------------------
-   TRACK ORDER
--------------------------------- */
 
-// const trackOrder = async (req, res) => {
-//   try {
-//     const { id } = req.params;
-
-//     const order = await Order.getOrderById(id);
-
-//     if (!order) {
-//       return res.status(404).json({
-//         success: false,
-//         message: "Order not found",
-//       });
-//     }
-
-//     if (!order.tracking_number) {
-//       return res.status(400).json({
-//         success: false,
-//         message: "Tracking number not available",
-//       });
-//     }
-//     const tracking = await shiprocketService.trackShipment(
-//       order.tracking_number,
-//       order.id,
-//     );
-
-//     res.json(tracking);
-//   } catch (err) {
-//     void logException(err);
-//     console.error("Tracking Error:", err.response?.data || err.message);
-
-//     res.status(500).json({
-//       success: false,
-//       message: err.response?.data || err.message,
-//     });
-//   }
-// };
 /* --------------------------------
    TRACK ORDER
 -------------------------------- */

@@ -92,46 +92,12 @@ const verifyOrderSnapshot = (
 /* =========================================================
    GENERATE MGO ORDER ID
 ========================================================= */
-
 const generateMgoOrderId = async (client = pool) => {
-  const dateResult = await client.query(
-    `
-    SELECT TO_CHAR(
-      CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Kolkata',
-      'YYMMDD'
-    ) AS date_part
-    `,
-  );
-
-  const datePart = dateResult.rows[0].date_part;
-
-  await client.query(
-    `
-    SELECT pg_advisory_xact_lock(hashtext($1))
-    `,
-    [`MGO${datePart}`],
-  );
-
   const result = await client.query(
-    `
-    SELECT
-      COALESCE(
-        MAX(RIGHT(order_id, 2)::INTEGER),
-        0
-      ) + 1 AS next_number
-    FROM orders
-    WHERE order_id LIKE $1
-    `,
-    [`MGO${datePart}%`],
+    `SELECT public.fun_mob_generate_mgo_order_id() AS order_id`,
   );
 
-  const nextNumber = Number(result.rows[0].next_number);
-
-  if (nextNumber > 99) {
-    throw new Error(`Daily MGO order limit reached for ${datePart}`);
-  }
-
-  return `MGO${datePart}${String(nextNumber).padStart(2, "0")}`;
+  return result.rows[0].order_id;
 };
 
 /* =========================================================
@@ -162,16 +128,8 @@ const createOrder = async (
     /* -----------------------------------------------------
        VALIDATE ADDRESS
     ----------------------------------------------------- */
-
     const addressResult = await db.query(
-      `
-      SELECT id, postal_code
-      FROM user_address
-      WHERE id = $1
-        AND user_id = $2
-        AND is_active = 1
-      LIMIT 1
-      `,
+      `SELECT * FROM public.fun_mob_validate_order_address($1, $2)`,
       [address_id, userId],
     );
 
@@ -185,38 +143,13 @@ const createOrder = async (
        item_id/product_id = parent product ID
        variant_id = product_variants.id
     ----------------------------------------------------- */
-
     const cartResult = checkoutSnapshot
       ? {
           rows: checkoutSnapshot.cartItems || [],
           rowCount: (checkoutSnapshot.cartItems || []).length,
         }
       : await db.query(
-          `
-          SELECT
-            c.id AS cart_id,
-            c.user_id,
-            c.item_id,
-            c.item_id AS product_id,
-            c.variant_id,
-            pv.size AS variant_size,
-            c.quantity,
-            pv.price AS price,
-            p.weight,
-            pv.stock,
-            (pv.price * c.quantity) AS total_price
-          FROM cart_items c
-          JOIN lkp_products p
-            ON p.id = c.item_id
-          JOIN product_variants pv
-            ON pv.id = c.variant_id
-           AND pv.product_id = p.id
-          WHERE c.user_id = $1
-            AND c.is_active = 1
-            AND p.is_active = 1
-            AND pv.is_active = 1
-          ORDER BY c.id DESC
-          `,
+          `SELECT * FROM public.fun_mob_get_checkout_cart_items($1)`,
           [userId],
         );
 
@@ -307,18 +240,7 @@ const createOrder = async (
 
     if (!buyNow && !checkoutSnapshot) {
       const lockedCartResult = await client.query(
-        `
-        SELECT
-          id AS cart_id,
-          item_id,
-          variant_id,
-          quantity
-        FROM cart_items
-        WHERE user_id = $1
-          AND is_active = 1
-        ORDER BY id DESC
-        FOR UPDATE
-        `,
+        `SELECT * FROM public.fun_mob_lock_checkout_cart($1)`,
         [userId],
       );
 
@@ -344,18 +266,9 @@ const createOrder = async (
 
     if (gatewayOrderId) {
       const existingOrderResult = await client.query(
-        `
-        SELECT *
-        FROM orders
-        WHERE tnx_order_id = $1
-          AND user_id = $2
-          AND is_active = 1
-        LIMIT 1
-        FOR UPDATE
-        `,
+        `SELECT * FROM public.fun_util_get_existing_payment_order($1, $2)`,
         [gatewayOrderId, userId],
       );
-
       const existingOrder = existingOrderResult.rows[0];
 
       if (existingOrder) {
@@ -387,26 +300,10 @@ const createOrder = async (
     /* -----------------------------------------------------
        VALIDATE VARIANT AVAILABILITY AND STOCK
     ----------------------------------------------------- */
-
     const variantIds = cartItems.map(getVariantId);
 
     const variantResult = await client.query(
-      `
-      SELECT
-        pv.id AS variant_id,
-        pv.product_id,
-        pv.price,
-        pv.stock,
-        pv.size,
-        p.weight
-      FROM product_variants pv
-      JOIN lkp_products p
-        ON p.id = pv.product_id
-      WHERE pv.id = ANY($1::int[])
-        AND p.is_active = 1
-        AND pv.is_active = 1
-      FOR SHARE OF pv, p
-      `,
+      `SELECT * FROM public.fun_util_get_order_variants($1)`,
       [variantIds],
     );
 
@@ -457,38 +354,14 @@ const createOrder = async (
     /* -----------------------------------------------------
        INSERT ORDER
     ----------------------------------------------------- */
-
     const orderResult = await client.query(
       `
-      INSERT INTO orders
-      (
-        user_id,
-        order_id,
-        tnx_order_id,
-        actual_amount,
-        membership_discount,
-        wallet_claim,
-        delivery_charge,
-        membership_id,
-        item_id,
-        quantity,
-        unit_price,
-        payable_amount,
-        coupon_discount,
-        referral_bonus,
-        status,
-        payment_status,
-        address_id,
-        hubcode
-      )
-      VALUES
-      (
-        $1, $2, $3, $4, $5, $6, $7, $8,
-        $9, $10, $11, $12, $13, $14,
-        'PLACED', $17, $15, $16
-      )
-      RETURNING *
-      `,
+  SELECT * FROM public.fun_mob_create_order(
+    $1, $2, $3, $4, $5, $6, $7, $8,
+    $9, $10, $11, $12, $13, $14,
+    $15, $16, $17
+  )
+  `,
       [
         userId,
         mgoOrderId,
@@ -533,22 +406,14 @@ const createOrder = async (
 
         if (snapshotCartIds.length > 0) {
           await client.query(
-            `
-            DELETE FROM cart_items
-            WHERE user_id = $1
-              AND id = ANY($2::int[])
-            `,
+            `SELECT public.fun_mob_clear_snapshot_cart($1, $2)`,
             [userId, snapshotCartIds],
           );
         }
       } else {
-        await client.query(
-          `
-          DELETE FROM cart_items
-          WHERE user_id = $1
-          `,
-          [userId],
-        );
+        await client.query(`SELECT public.fun_mob_clear_order_cart($1)`, [
+          userId,
+        ]);
       }
     }
 
@@ -602,16 +467,8 @@ const createBuyNowOrder = async (
     /* -----------------------------------------------------
        VALIDATE ADDRESS
     ----------------------------------------------------- */
-
     const addressResult = await db.query(
-      `
-      SELECT id, postal_code
-      FROM user_address
-      WHERE id = $1
-        AND user_id = $2
-        AND is_active = 1
-      LIMIT 1
-      `,
+      `SELECT * FROM public.fun_mob_validate_order_address($1, $2)`,
       [address_id, userId],
     );
 
@@ -645,25 +502,8 @@ const createBuyNowOrder = async (
     /* -----------------------------------------------------
        GET PARENT PRODUCT AND SELECTED VARIANT
     ----------------------------------------------------- */
-
     const productResult = await db.query(
-      `
-      SELECT
-        p.id AS product_id,
-        p.weight,
-        pv.id AS variant_id,
-        pv.size AS variant_size,
-        pv.price,
-        pv.stock
-      FROM lkp_products p
-      JOIN product_variants pv
-        ON pv.product_id = p.id
-      WHERE p.id = $1
-        AND pv.id = $2
-        AND p.is_active = 1
-        AND pv.is_active = 1
-      LIMIT 1
-      `,
+      `SELECT * FROM public.fun_mob_get_buy_now_variant($1, $2)`,
       [productId, variantId],
     );
 
@@ -781,15 +621,7 @@ const createBuyNowOrder = async (
 
     if (gatewayOrderId) {
       const existingOrderResult = await client.query(
-        `
-        SELECT *
-        FROM orders
-        WHERE tnx_order_id = $1
-          AND user_id = $2
-          AND is_active = 1
-        LIMIT 1
-        FOR UPDATE
-        `,
+        `SELECT * FROM public.fun_util_get_existing_payment_order($1, $2)`,
         [gatewayOrderId, userId],
       );
 
@@ -824,23 +656,8 @@ const createBuyNowOrder = async (
     /* -----------------------------------------------------
        LOCK AND VALIDATE VARIANT STOCK
     ----------------------------------------------------- */
-
     const lockedVariantResult = await client.query(
-      `
-      SELECT
-        pv.id AS variant_id,
-        pv.product_id,
-        pv.price,
-        pv.stock
-      FROM product_variants pv
-      JOIN lkp_products p
-        ON p.id = pv.product_id
-      WHERE pv.id = $1
-        AND pv.product_id = $2
-        AND pv.is_active = 1
-        AND p.is_active = 1
-      FOR UPDATE OF pv
-      `,
+      `SELECT * FROM public.fun_mob_lock_buy_now_variant($1, $2)`,
       [variantId, productId],
     );
 
@@ -873,38 +690,14 @@ const createBuyNowOrder = async (
     /* -----------------------------------------------------
        INSERT BUY NOW ORDER
     ----------------------------------------------------- */
-
     const orderResult = await client.query(
       `
-      INSERT INTO orders
-      (
-        user_id,
-        order_id,
-        tnx_order_id,
-        actual_amount,
-        membership_discount,
-        wallet_claim,
-        delivery_charge,
-        membership_id,
-        item_id,
-        quantity,
-        unit_price,
-        payable_amount,
-        coupon_discount,
-        referral_bonus,
-        status,
-        payment_status,
-        address_id,
-        hubcode
-      )
-      VALUES
-      (
-        $1, $2, $3, $4, $5, $6, $7, $8,
-        $9, $10, $11, $12, $13, $14,
-        'PLACED', $17, $15, $16
-      )
-      RETURNING *
-      `,
+  SELECT * FROM public.fun_mob_create_order(
+    $1, $2, $3, $4, $5, $6, $7, $8,
+    $9, $10, $11, $12, $13, $14,
+    $15, $16, $17
+  )
+  `,
       [
         userId,
         mgoOrderId,
@@ -963,28 +756,8 @@ const createBuyNowOrder = async (
 /* =========================================================
    GET ALL ORDERS
 ========================================================= */
-
 const getOrders = async () => {
-  const result = await pool.query(
-    `
-    SELECT *
-    FROM (
-      SELECT
-        o.*,
-        latest_status.new_status AS current_status,
-        latest_status.new_status IS NOT NULL AS status_history_available
-      FROM public.orders o
-      LEFT JOIN LATERAL (
-        SELECT ot.new_status
-        FROM public.order_tracking ot
-        WHERE ot.order_id = o.order_id
-        ORDER BY ot.created_at DESC, ot.id DESC
-        LIMIT 1
-      ) latest_status ON TRUE
-    ) orders_with_status
-    ORDER BY id DESC
-    `,
-  );
+  const result = await pool.query(`SELECT * FROM public.fun_util_get_orders()`);
 
   return result.rows.map((order) => ({
     ...order,
@@ -995,39 +768,14 @@ const getOrders = async () => {
 /* =========================================================
    GET ORDER BY ID
 ========================================================= */
-
 const getOrderById = async (id) => {
   const result = await pool.query(
-    `
-    SELECT
-      o.*,
-      a.full_name,
-      a.phone,
-      a.address_line1,
-      a.address_line2,
-      a.city,
-      a.state,
-      a.country,
-      a.postal_code
-    FROM orders o
-    LEFT JOIN user_address a
-      ON a.id = o.address_id
-    WHERE
-      (
-        $1::text ~ '^[0-9]+$'
-        AND o.id = $1::integer
-      )
-      OR o.order_id = $1::text
-    LIMIT 1
-    `,
+    `SELECT * FROM public.fun_util_get_order_by_id($1)`,
     [String(id)],
   );
 
   return result.rows[0];
 };
-
-
-
 
 /* =========================================================
    GET ORDERS BY PUBLIC USER ID
@@ -1037,100 +785,17 @@ const getOrderById = async (id) => {
 
 const getOrdersByUserId = async (userId) => {
   const result = await pool.query(
-    `
-    SELECT
-      o.id,
-      o.user_id,
-      o.order_id,
-      o.tnx_order_id,
-      o.actual_amount,
-      o.membership_discount,
-      o.wallet_claim,
-      o.delivery_charge,
-      o.payable_amount,
-      latest_status.new_status AS status,
-      latest_status.new_status AS current_status,
-      latest_status.new_status IS NOT NULL AS status_history_available,
-      o.payment_status,
-      o.warehouse_id,
-      o.tracking_number,
-      o.courier_name,
-      o.address_id,
-      o.admin_verified,
-      o.admin_accepted,
-      o.delivery_method,
-      o.created_at,
-
-      pv.product_id,
-      pv.id AS variant_id,
-      pv.size AS variant_size,
-
-      COALESCE(
-        (
-          SELECT ai.url
-          FROM app_images ai
-          WHERE ai.product_id = pv.product_id
-            AND ai.image_type = 'PRODUCT_IMAGE'
-          ORDER BY ai.id ASC
-          LIMIT 1
-        ),
-        p.image
-      ) AS image
-
-    FROM orders o
-
-    LEFT JOIN LATERAL (
-      SELECT ot.new_status
-      FROM public.order_tracking ot
-      WHERE ot.order_id = o.order_id
-      ORDER BY ot.created_at DESC, ot.id DESC
-      LIMIT 1
-    ) latest_status ON TRUE
-
-    LEFT JOIN product_variants pv
-      ON pv.id = o.item_id[1]
-
-    LEFT JOIN lkp_products p
-      ON p.id = pv.product_id
-
-    WHERE o.user_id = $1
-    ORDER BY o.id DESC
-    `,
+    `SELECT * FROM public.fun_util_get_orders_by_user_id($1)`,
     [String(userId).trim()],
   );
 
   return result.rows;
 };
 
-
 const getOrderByIdForUser = async (id, userId) => {
   const result = await pool.query(
-    `
-    SELECT
-      o.*,
-      a.full_name,
-      a.phone,
-      a.address_line1,
-      a.address_line2,
-      a.city,
-      a.state,
-      a.country,
-      a.postal_code
-    FROM orders o
-    LEFT JOIN user_address a
-      ON a.id = o.address_id
-    WHERE (
-      (
-        $1::text ~ '^[0-9]+$'
-        AND o.id = $1::integer
-      )
-      OR o.order_id = $1::text
-    )
-      AND o.user_id = $2
-      AND o.is_active = 1
-    LIMIT 1
-    `,
-    [String(id), String(userId).trim()]
+    `SELECT * FROM public.fun_mob_get_order_by_id_for_user($1, $2)`,
+    [String(id), String(userId).trim()],
   );
 
   return result.rows[0];
@@ -1141,104 +806,37 @@ const getOrderByIdForUser = async (id, userId) => {
 
    orders.item_id contains product_variants.id.
 ========================================================= */
-
 const getOrderItems = async (orderId) => {
   const result = await pool.query(
-    `
-    SELECT
-      x.item_index AS id,
-
-      pv.product_id,
-      pv.id AS variant_id,
-      pv.size AS variant_size,
-
-      p.name AS product_name,
-
-      COALESCE(
-        (
-          SELECT ai.url
-          FROM app_images ai
-          WHERE ai.product_id = pv.product_id
-            AND ai.image_type = 'PRODUCT_IMAGE'
-          ORDER BY ai.id ASC
-          LIMIT 1
-        ),
-        p.image
-      ) AS image,
-
-      x.quantity,
-      x.unit_price,
-      (x.quantity * x.unit_price) AS total_price
-
-    FROM orders o
-
-    CROSS JOIN LATERAL
-      unnest(
-        o.item_id,
-        o.quantity,
-        o.unit_price
-      )
-      WITH ORDINALITY
-      AS x(
-        item_id,
-        quantity,
-        unit_price,
-        item_index
-      )
-
-    JOIN product_variants pv
-      ON pv.id = x.item_id
-
-    JOIN lkp_products p
-      ON p.id = pv.product_id
-
-    WHERE
-      (
-        $1::text ~ '^[0-9]+$'
-        AND o.id = $1::integer
-      )
-      OR o.order_id = $1::text
-
-    ORDER BY x.item_index
-    `,
+    `SELECT * FROM public.fun_util_get_order_items($1)`,
     [String(orderId)],
   );
 
   return result.rows;
 };
 
-
 /* =========================================================
    UPDATE ORDER STATUS
    Record every actual status transition.
 ========================================================= */
 
-const updateOrder = async (
-  id,
-  status,
-  changedBy = null,
-  source = "VENDOR"
-) => {
+const updateOrder = async (id, status, changedBy = null, source = "VENDOR") => {
   const client = await pool.connect();
 
   try {
     await client.query("BEGIN");
 
-    const newStatus = String(status || "").trim().toUpperCase();
+    const newStatus = String(status || "")
+      .trim()
+      .toUpperCase();
 
     if (!newStatus) {
       throw new Error("Order status is required");
     }
-
     // Lock the order to prevent concurrent status updates.
     const existingResult = await client.query(
-      `
-      SELECT *
-      FROM public.orders
-      WHERE id = $1::integer
-      FOR UPDATE
-      `,
-      [Number(id)]
+      `SELECT * FROM public.fun_util_lock_order_for_update($1)`,
+      [Number(id)],
     );
 
     const existingOrder = existingResult.rows[0];
@@ -1249,7 +847,9 @@ const updateOrder = async (
     }
 
     const actor = changedBy == null ? null : String(changedBy);
-    const eventSource = String(source || "VENDOR").trim().toUpperCase();
+    const eventSource = String(source || "VENDOR")
+      .trim()
+      .toUpperCase();
 
     const transition = await recordOrderStatusTransition(
       client,
@@ -1271,25 +871,17 @@ const updateOrder = async (
   }
 };
 
-
-
 /* =========================================================
    DELETE ORDER
 ========================================================= */
-
 const deleteOrder = async (id) => {
   const result = await pool.query(
-    `
-    DELETE FROM orders
-    WHERE id = $1
-    RETURNING *
-    `,
+    `SELECT * FROM public.fun_mob_delete_order($1)`,
     [id],
   );
 
   return result.rows[0];
 };
-
 
 /* =========================================================
    SHIP ORDER
@@ -1303,13 +895,8 @@ const shipOrder = async (orderId, trackingNumber, courierName) => {
     await client.query("BEGIN");
 
     const existingResult = await client.query(
-      `
-      SELECT id, order_id
-      FROM public.orders
-      WHERE id = $1::integer
-      FOR UPDATE
-      `,
-      [Number(orderId)]
+      `SELECT * FROM public.fun_util_lock_order_for_shipment($1)`,
+      [Number(orderId)],
     );
 
     const existingOrder = existingResult.rows[0];
@@ -1325,17 +912,9 @@ const shipOrder = async (orderId, trackingNumber, courierName) => {
       "PROCESSING",
       "SYSTEM",
     );
-
     const result = await client.query(
-      `
-      UPDATE public.orders
-      SET
-        tracking_number = $2,
-        courier_name = $3
-      WHERE id = $1::integer
-      RETURNING *
-      `,
-      [Number(orderId), trackingNumber, courierName]
+      `SELECT * FROM public.fun_util_update_order_shipment($1, $2, $3)`,
+      [Number(orderId), trackingNumber, courierName],
     );
 
     if (!result.rows[0]) {
@@ -1358,7 +937,6 @@ const shipOrder = async (orderId, trackingNumber, courierName) => {
     client.release();
   }
 };
-
 
 /* =========================================================
    TRACK ORDER
@@ -1400,21 +978,13 @@ const trackOrder = async (req, res) => {
     });
   }
 };
+/* =========================================================
+   GET ORDER STATUS HISTORY
+========================================================= */
 const getOrderStatusHistory = async (publicOrderId) => {
   const result = await pool.query(
-    `
-    SELECT
-      id,
-      previous_status,
-      new_status,
-      source,
-      changed_by,
-      created_at
-    FROM public.order_tracking
-    WHERE order_id = $1
-    ORDER BY created_at ASC, id ASC
-    `,
-    [String(publicOrderId)]
+    `SELECT * FROM public.fun_util_get_order_status_history($1)`,
+    [String(publicOrderId)],
   );
 
   return result.rows;

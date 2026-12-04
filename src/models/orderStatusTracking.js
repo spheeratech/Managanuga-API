@@ -12,11 +12,7 @@ const getLatestOrderTrackingStatus = (history) => {
 const getLatestOrderTrackingStatusForOrder = async (client, publicOrderId) => {
   const result = await client.query(
     `
-    SELECT new_status
-    FROM public.order_tracking
-    WHERE order_id = $1
-    ORDER BY created_at DESC, id DESC
-    LIMIT 1
+    SELECT * FROM public.fun_util_get_latest_order_tracking_status_for_order($1)
     `,
     [String(publicOrderId)],
   );
@@ -57,22 +53,6 @@ const recordOrderStatusTransition = async (
     normalizedRequestedStatus != null &&
     normalizeStatus(previousStatus) !== normalizedRequestedStatus;
 
-  // if (transitioned) {
-  //   await client.query(
-  //     `
-  //     INSERT INTO public.order_tracking
-  //       (order_id, previous_status, new_status, source, changed_by)
-  //     VALUES ($1, $2, $3, $4, $5)
-  //     `,
-  //     [
-  //       lockedOrder.order_id,
-  //       previousStatus,
-  //       normalizedRequestedStatus,
-  //       source,
-  //       changedBy == null ? null : String(changedBy),
-  //     ],
-  //   );
-  // }
   if (transitioned) {
     const isVendorDelivery =
       ["SELF", "VENDOR", "VENDOR_DELIVERY"].includes(
@@ -83,20 +63,10 @@ const recordOrderStatusTransition = async (
       // VENDOR DELIVERY - STORE IST
       await client.query(
         `
-      INSERT INTO public.order_tracking
-        (
-          order_id,
-          previous_status,
-          new_status,
-          source,
-          changed_by,
-          created_at
-        )
-      VALUES (
-        $1, $2, $3, $4, $5,
-        CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Kolkata'
-      )
-      `,
+    SELECT public.fun_util_record_order_status_transition_vendor(
+      $1, $2, $3, $4, $5
+    )
+    `,
         [
           lockedOrder.order_id,
           previousStatus,
@@ -109,10 +79,10 @@ const recordOrderStatusTransition = async (
       // EXISTING MANAGANUGA FLOW - UNCHANGED
       await client.query(
         `
-      INSERT INTO public.order_tracking
-        (order_id, previous_status, new_status, source, changed_by)
-      VALUES ($1, $2, $3, $4, $5)
-      `,
+    SELECT public.fun_util_record_order_status_transition(
+      $1, $2, $3, $4, $5
+    )
+    `,
         [
           lockedOrder.order_id,
           previousStatus,

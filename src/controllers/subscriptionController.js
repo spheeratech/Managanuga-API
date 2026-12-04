@@ -1,4 +1,3 @@
-
 const { logException } = require("../utils/exceptionLogger.js");
 const razorpayService = require("../services/razorpayService");
 const pool = require("../../db");
@@ -178,6 +177,70 @@ const createSubscriptionPlan = async (req, res) => {
     });
   }
 };
+// =====================================================
+// ADMIN: UPDATE SUBSCRIPTION PLAN
+// =====================================================
+
+const updateSubscriptionPlan = async (req, res) => {
+  try {
+    const { planId } = req.params;
+
+    const {
+      plan_name,
+      plan_price,
+      wallet_bonus,
+      monthly_claim,
+      discount_percentage,
+      monthly_limit_litres,
+      validity_months,
+      description,
+      display_order,
+      performedByUserId,
+    } = req.body;
+
+    if (!planId) {
+      return res.status(400).json({
+        success: false,
+        message: "planId is required",
+      });
+    }
+
+    const plan = await Subscription.updatePlan(planId, {
+      plan_name,
+      plan_price,
+      wallet_bonus,
+      monthly_claim,
+      discount_percentage,
+      monthly_limit_litres,
+      validity_months,
+      description,
+      display_order,
+    });
+
+    await notifySubscriptionAdmin({
+      userId: performedByUserId,
+      title: "Subscription Plan Updated",
+      message: `Subscription plan "${plan.plan_name}" was updated successfully.`,
+      planId: plan.id,
+    });
+
+    return res.status(200).json({
+      success: true,
+      message: "Subscription plan updated successfully",
+      plan,
+    });
+  } catch (error) {
+    void logException(error);
+
+    console.error("Update Subscription Plan Error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Failed to update subscription plan",
+      error: error.message,
+    });
+  }
+};
 const verifySubscriptionPayment = async (req, res) => {
   const client = await pool.connect();
 
@@ -258,34 +321,11 @@ const verifySubscriptionPayment = async (req, res) => {
     // =====================================================
     // 5. CHECK WHETHER CUSTOMER ALREADY EXISTS
     // =====================================================
-
     const existingUser = await client.query(
       `
-      SELECT
-        ul.user_id,
-        ul.username,
-        ul.mobile_no,
-        ul.role,
-        ul.is_active,
-
-        ui.first_name,
-        ui.last_name,
-        ui.email,
-        ui.address,
-        ui.city,
-        ui.state,
-        ui.pincode,
-        ui.subscription
-
-      FROM user_login ul
-
-      LEFT JOIN user_info ui
-        ON ul.user_id = ui.user_id
-
-      WHERE ul.mobile_no = $1
-
-      LIMIT 1
-      `,
+  SELECT *
+  FROM public.fun_web_verify_subscription_payment_get_existing_user($1)
+  `,
       [phone],
     );
 
@@ -305,12 +345,8 @@ const verifySubscriptionPayment = async (req, res) => {
       // Make account CUSTOMER and active
       await client.query(
         `
-        UPDATE user_login
-        SET
-          role = 5,
-          is_active = 1
-        WHERE user_id = $1
-        `,
+  SELECT public.fun_web_verify_subscription_payment_update_user_login($1)
+  `,
         [userId],
       );
 
@@ -320,11 +356,9 @@ const verifySubscriptionPayment = async (req, res) => {
 
       const userInfoCheck = await client.query(
         `
-        SELECT user_id
-        FROM user_info
-        WHERE user_id = $1
-        LIMIT 1
-        `,
+  SELECT *
+  FROM public.fun_web_verify_subscription_payment_check_user_info($1)
+  `,
         [userId],
       );
 
@@ -335,18 +369,10 @@ const verifySubscriptionPayment = async (req, res) => {
       if (userInfoCheck.rows.length > 0) {
         await client.query(
           `
-          UPDATE user_info
-          SET
-            first_name = $1,
-            last_name = $2,
-            email = $3,
-            address = $4,
-            city = $5,
-            state = $6,
-            pincode = $7,
-            subscription = $8
-          WHERE user_id = $9
-          `,
+  SELECT public.fun_web_verify_subscription_payment_update_user_info(
+    $1,$2,$3,$4,$5,$6,$7,$8,$9
+  )
+  `,
           [
             first_name,
             last_name,
@@ -369,31 +395,10 @@ const verifySubscriptionPayment = async (req, res) => {
       else {
         await client.query(
           `
-          INSERT INTO user_info
-          (
-            user_id,
-            first_name,
-            last_name,
-            email,
-            address,
-            city,
-            state,
-            pincode,
-            subscription
-          )
-          VALUES
-          (
-            $1,
-            $2,
-            $3,
-            $4,
-            $5,
-            $6,
-            $7,
-            $8,
-            $9
-          )
-          `,
+    SELECT public.fun_web_verify_subscription_payment_insert_user_info(
+      $1,$2,$3,$4,$5,$6,$7,$8,$9
+    )
+    `,
           [
             userId,
             first_name,
@@ -427,11 +432,9 @@ const verifySubscriptionPayment = async (req, res) => {
 
       const usernameCheck = await client.query(
         `
-        SELECT id
-        FROM user_login
-        WHERE username = $1
-        LIMIT 1
-        `,
+  SELECT *
+  FROM public.fun_web_verify_subscription_payment_check_username($1)
+  `,
         [username],
       );
 
@@ -444,15 +447,11 @@ const verifySubscriptionPayment = async (req, res) => {
 
       // GET CUSTOMER ROLE ID
       // ===================================================
-
       const customerRoleResult = await client.query(
         `
-        SELECT id
-        FROM lkp_user_roles
-        WHERE id = 5
-          AND UPPER(TRIM(role_name)) = 'CUSTOMER'
-        LIMIT 1
-        `,
+  SELECT *
+  FROM public.fun_web_verify_subscription_payment_get_customer_role()
+  `,
       );
 
       if (customerRoleResult.rows.length === 0) {
@@ -460,7 +459,6 @@ const verifySubscriptionPayment = async (req, res) => {
       }
 
       const customerRoleId = customerRoleResult.rows[0].id;
-
       // ===================================================
       // INSERT USER_LOGIN
       // Store numeric role ID in the existing role column
@@ -468,31 +466,10 @@ const verifySubscriptionPayment = async (req, res) => {
 
       await client.query(
         `
-        INSERT INTO user_login
-        (
-          user_id,
-          username,
-          mobile_no,
-          password,
-          role,
-          is_active,
-          created_by,
-          assigned_by,
-          relationship_type
-        )
-        VALUES
-        (
-          $1,
-          $2,
-          $3,
-          $4,
-          $5,
-          1,
-          'SUPER_ADMIN',
-          NULL,
-          'CUSTOMER'
-        )
-        `,
+  SELECT public.fun_web_verify_subscription_payment_insert_user_login(
+    $1,$2,$3,$4,$5
+  )
+  `,
         [userId, username, phone, temporaryPassword, customerRoleId],
       );
 
@@ -511,31 +488,10 @@ const verifySubscriptionPayment = async (req, res) => {
 
       await client.query(
         `
-        INSERT INTO user_info
-        (
-          user_id,
-          first_name,
-          last_name,
-          email,
-          address,
-          city,
-          state,
-          pincode,
-          subscription
-        )
-        VALUES
-        (
-          $1,
-          $2,
-          $3,
-          $4,
-          $5,
-          $6,
-          $7,
-          $8,
-          $9
-        )
-        `,
+  SELECT public.fun_web_verify_subscription_payment_insert_user_info(
+    $1,$2,$3,$4,$5,$6,$7,$8,$9
+  )
+  `,
         [
           userId,
           first_name,
@@ -783,23 +739,13 @@ const validateReferralCode = async (req, res) => {
       });
     }
 
-const referralResult = await pool.query(
-  `
-  SELECT
-    ul.user_id,
-    ui.referral_code
-  FROM user_info ui
-  INNER JOIN user_login ul
-    ON ul.user_id = ui.user_id
-  WHERE (
-    UPPER(TRIM(ui.referral_code)) = UPPER(TRIM($1))
-    OR UPPER(TRIM(ul.user_id)) = UPPER(TRIM($1))
-  )
-    AND ul.is_active = 1
-  LIMIT 1
+    const referralResult = await pool.query(
+      `
+  SELECT *
+  FROM public.fun_mob_validate_referral_code($1)
   `,
-  [referralCode.trim()],
-);
+      [referralCode.trim()],
+    );
 
     const referrer = referralResult.rows[0];
 
@@ -814,11 +760,8 @@ const referralResult = await pool.query(
     // Resolve the current user so self-referral can be rejected.
     const currentUserResult = await pool.query(
       `
-  SELECT user_id
-  FROM user_login
-  WHERE user_id = $1
-    AND is_active = 1
-  LIMIT 1
+  SELECT *
+  FROM public.fun_mob_validate_referral_code_current_user($1)
   `,
       [String(userId).trim()],
     );
@@ -832,9 +775,9 @@ const referralResult = await pool.query(
     }
 
     if (
-  String(referrer.user_id).trim().toUpperCase() ===
-  String(userId).trim().toUpperCase()
-) {
+      String(referrer.user_id).trim().toUpperCase() ===
+      String(userId).trim().toUpperCase()
+    ) {
       return res.status(400).json({
         success: false,
         valid: false,
@@ -911,4 +854,5 @@ module.exports = {
   deleteSubscriptionPlan,
   validateReferralCode,
   getMembershipWallet,
+  updateSubscriptionPlan,
 };

@@ -1,4 +1,3 @@
-
 const { logException } = require("../utils/exceptionLogger.js");
 const FAQ = require("../models/FAQ");
 const pool = require("../../db");
@@ -17,21 +16,10 @@ const getFAQs = async (req, res) => {
 
     const loginResult = await pool.query(
       `
-      SELECT
-        user_login.user_id,
-        user_login.id AS login_id,
-        ur.role_name AS role
-      FROM user_login
-      LEFT JOIN lkp_user_roles ur
-        ON ur.id = user_login.role
-      WHERE (
-        user_login.user_id = $1
-        OR user_login.id::text = $1
-      )
-      AND user_login.is_active = 1
-      LIMIT 1
-      `,
-      [String(userId).trim()]
+  SELECT *
+  FROM public.fun_mob_get_faqs_login_user($1)
+  `,
+      [String(userId).trim()],
     );
 
     const loginUser = loginResult.rows[0];
@@ -54,8 +42,7 @@ const getFAQs = async (req, res) => {
     }
 
     // Customer FAQ uses the USER FAQ document.
-    const faqRole =
-      loginRole === "CUSTOMER" ? "USER" : loginRole;
+    const faqRole = loginRole === "CUSTOMER" ? "USER" : loginRole;
 
     if (!["USER", "VENDOR", "RESELLER"].includes(faqRole)) {
       return res.status(400).json({

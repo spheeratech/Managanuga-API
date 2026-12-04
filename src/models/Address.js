@@ -1,10 +1,12 @@
-
 const pool = require("../../db");
-
 const normalizeDefaultFlag = (value) =>
   value === true ||
   value === 1 ||
-  ["true", "1"].includes(String(value ?? "").trim().toLowerCase());
+  ["true", "1"].includes(
+    String(value ?? "")
+      .trim()
+      .toLowerCase(),
+  );
 
 /**
  * Resolve a public user_id (MGU...) and verify that the user exists.
@@ -12,18 +14,13 @@ const normalizeDefaultFlag = (value) =>
 const resolvePublicUserId = async (publicUserId) => {
   if (!publicUserId) return null;
 
-  const query = `
-    SELECT id, user_id
-    FROM user_login
-    WHERE user_id = $1
-    LIMIT 1;
-  `;
-
-  const result = await pool.query(query, [String(publicUserId)]);
+  const result = await pool.query(
+    `SELECT * FROM public.fun_mob_resolve_public_user_id($1)`,
+    [String(publicUserId)],
+  );
 
   return result.rows[0] || null;
 };
-
 
 /**
  * Create address for an authenticated user.
@@ -41,26 +38,6 @@ const createAddress = async (addressData) => {
     throw new Error(`User not found for user_id: ${publicUserId}`);
   }
 
-  const query = `
-    INSERT INTO user_address (
-      user_id,
-      address_type,
-      full_name,
-      phone,
-      address_line1,
-      address_line2,
-      city,
-      state,
-      country,
-      postal_code,
-      is_default
-    )
-    VALUES (
-      $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11
-    )
-    RETURNING *;
-  `;
-
   const values = [
     user.user_id,
     addressData.address_type || "HOME",
@@ -75,11 +52,18 @@ const createAddress = async (addressData) => {
     normalizeDefaultFlag(addressData.is_default),
   ];
 
-  const result = await pool.query(query, values);
+  const result = await pool.query(
+    `
+    SELECT * FROM public.fun_mob_create_address(
+      $1, $2, $3, $4, $5, $6,
+      $7, $8, $9, $10, $11
+    )
+    `,
+    values,
+  );
 
   return result.rows[0];
 };
-
 
 /**
  * Get addresses belonging only to the authenticated user.
@@ -89,31 +73,16 @@ const getAddresses = async (filters = {}) => {
     throw new Error("user_id is required");
   }
 
-  let query = `
-    SELECT *
-    FROM user_address
-    WHERE user_id = $1
-  `;
-
-  const values = [String(filters.user_id)];
-  let count = 2;
-
-  if (filters.city) {
-    query += ` AND city = $${count++}`;
-    values.push(filters.city);
-  }
-
-  query += ` ORDER BY id DESC`;
-
-  const result = await pool.query(query, values);
+  const result = await pool.query(
+    `SELECT * FROM public.fun_mob_get_addresses($1, $2)`,
+    [String(filters.user_id), filters.city || null],
+  );
 
   return result.rows;
 };
 
-
 /**
  * Update an address only when it belongs to the authenticated user.
- *
  * user_id cannot be changed through this function.
  */
 const updateAddress = async (id, data, userId) => {
@@ -144,7 +113,7 @@ const updateAddress = async (id, data, userId) => {
       values.push(
         field === "is_default"
           ? normalizeDefaultFlag(data[field])
-          : data[field]
+          : data[field],
       );
     }
   }
@@ -153,26 +122,20 @@ const updateAddress = async (id, data, userId) => {
     return null;
   }
 
-  const setClause = fields
-    .map((field, index) => `${field} = $${index + 1}`)
-    .join(", ");
+  const filteredData = Object.fromEntries(
+    fields.map((field, index) => [
+      field,
+      values[index] === undefined ? null : values[index],
+    ]),
+  );
 
-  values.push(id);
-  values.push(String(userId));
-
-  const query = `
-    UPDATE user_address
-    SET ${setClause}
-    WHERE id = $${values.length - 1}
-      AND user_id = $${values.length}
-    RETURNING *;
-  `;
-
-  const result = await pool.query(query, values);
+  const result = await pool.query(
+    `SELECT * FROM public.fun_mob_update_address($1, $2, $3)`,
+    [id, String(userId), JSON.stringify(filteredData)],
+  );
 
   return result.rows[0];
 };
-
 
 /**
  * Delete an address only when it belongs to the authenticated user.
@@ -182,21 +145,13 @@ const deleteAddress = async (id, userId) => {
     throw new Error("Authenticated user is required");
   }
 
-  const query = `
-    DELETE FROM user_address
-    WHERE id = $1
-      AND user_id = $2
-    RETURNING *;
-  `;
-
-  const result = await pool.query(query, [
-    id,
-    String(userId),
-  ]);
+  const result = await pool.query(
+    `SELECT * FROM public.fun_mob_delete_address($1, $2)`,
+    [id, String(userId)],
+  );
 
   return result.rows[0];
 };
-
 
 /**
  * Get default address by public user_id.
@@ -206,20 +161,13 @@ const getDefaultAddress = async (userId) => {
     throw new Error("user_id is required");
   }
 
-  const query = `
-    SELECT *
-    FROM user_address
-    WHERE user_id = $1
-      AND is_default = TRUE
-    ORDER BY id DESC
-    LIMIT 1;
-  `;
-
-  const result = await pool.query(query, [String(userId)]);
+  const result = await pool.query(
+    `SELECT * FROM public.fun_mob_get_default_address($1)`,
+    [String(userId)],
+  );
 
   return result.rows[0];
 };
-
 
 module.exports = {
   createAddress,

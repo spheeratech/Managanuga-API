@@ -1,18 +1,12 @@
-
 const { logException } = require("../utils/exceptionLogger.js");
 const pool = require("../../db");
 
 // 1. STATES - Dynamic from StateList
 const getStates = async () => {
   try {
-    const result = await pool.query(`
-      SELECT
-        state_id AS id,
-        TRIM("state_name") AS name
-      FROM public.lkp_states      
-        WHERE is_active = 1
-      ORDER BY state_id ASC
-    `);
+    const result = await pool.query(
+      `SELECT * FROM public.fun_web_get_states()`,
+    );
 
     return result.rows;
   } catch (err) {
@@ -21,6 +15,7 @@ const getStates = async () => {
     return [];
   }
 };
+
 // 2. DISTRICTS - Dynamic from lkp_districts
 const getDistrictsByState = async (stateId) => {
   try {
@@ -31,16 +26,7 @@ const getDistrictsByState = async (stateId) => {
     if (!term) return [];
 
     const result = await pool.query(
-      `
-      SELECT DISTINCT
-        d.dist_id AS id,
-        TRIM(d.dist_name) AS name,
-        d.state_id
-      FROM public.lkp_districts d
-      INNER JOIN public.lkp_states s ON d.state_id = s.state_id
-      WHERE d.state_id = $1
-      ORDER BY dist_id ASC
-    `,
+      `SELECT * FROM public.fun_web_get_districts_by_state($1)`,
       [term],
     );
 
@@ -55,19 +41,10 @@ const getDistrictsByState = async (stateId) => {
   }
 };
 
-// 3. CITIES - Queries distname or matches via distcode
-
+// 3. CITIES
 const getCitiesByDistrict = async (stateId, distId) => {
   const result = await pool.query(
-    `
-    SELECT DISTINCT
-      c.city_id AS id,
-      TRIM(c.city_name) AS name
-    FROM public.lkp_cities c
-    WHERE c.state_id = $1
-      AND c.dist_id = $2
-    ORDER BY c.city_id ASC
-    `,
+    `SELECT * FROM public.fun_web_get_cities_by_district($1, $2)`,
     [stateId, distId],
   );
 
@@ -91,30 +68,7 @@ const getPincodesByCity = async (stateId, distId, cityId) => {
     }
 
     const result = await pool.query(
-      `
-      SELECT DISTINCT
-        p.area_id AS id,
-        
-
-        p.area_name AS name,
-        p.pincode As pincode
-      FROM public.lkp_area_pincode p
-      WHERE p.state_id = $1
-        AND p.district_id = $2
-        AND p.city_id = $3
-        AND p.is_active = 1
-        AND NOT EXISTS (
-          SELECT 1
-          FROM hubs h
-          WHERE h.hubpincode = p.pincode
-        )
-        AND NOT EXISTS (
-          SELECT 1
-          FROM hubroute hr
-          WHERE hr.hubroutepincode = p.pincode
-        )
-      ORDER BY p.pincode ASC
-      `,
+      `SELECT * FROM public.fun_web_get_pincodes_by_city($1, $2, $3)`,
       [stateTerm, districtTerm, cityTerm],
     );
 
@@ -128,101 +82,46 @@ const getPincodesByCity = async (stateId, distId, cityId) => {
     throw error;
   }
 };
+
 // 5. CREATE AREA - Insert into lkp_area_pincode
 const createArea = async (areaData) => {
   const { area_name, pincode, city_id, district_id, state_id, created_by } =
     areaData;
 
-  // Check whether this pincode already exists
-  const existingArea = await pool.query(
-    `
-    SELECT area_id, area_name, pincode
-    FROM public.lkp_area_pincode
-    WHERE pincode = $1
-    LIMIT 1
-    `,
-    [Number(pincode)],
-  );
-
-  if (existingArea.rows.length > 0) {
-    const error = new Error(
-      `Pincode ${pincode} already exists in the database.`,
+  try {
+    const result = await pool.query(
+      `SELECT * FROM public.fun_web_create_area($1, $2, $3, $4, $5, $6)`,
+      [
+        area_name,
+        Number(pincode),
+        city_id,
+        district_id,
+        state_id,
+        created_by || null,
+      ],
     );
 
-    error.code = "PINCODE_EXISTS";
-    error.existingArea = existingArea.rows[0];
+    return result.rows[0];
+  } catch (dbError) {
+    if (dbError.code === "MG001") {
+      const error = new Error(
+        `Pincode ${pincode} already exists in the database.`,
+      );
 
-    throw error;
+      error.code = "PINCODE_EXISTS";
+      error.existingArea = JSON.parse(dbError.detail);
+
+      throw error;
+    }
+
+    throw dbError;
   }
-
-  // Insert only when the pincode does not exist
-  const result = await pool.query(
-    `
-    INSERT INTO public.lkp_area_pincode (
-      area_id,
-      area_name,
-      pincode,
-      city_id,
-      district_id,
-      state_id,
-      created_by,
-      is_active
-    )
-    VALUES (
-      nextval('public.area_pin_code_area_id_seq'),
-      $1, $2, $3, $4, $5, $6, 1
-    )
-    RETURNING
-      area_id,
-      area_name,
-      pincode,
-      city_id,
-      district_id,
-      state_id,
-      created_by,
-      is_active,
-      created_at
-    `,
-    [
-      area_name,
-      Number(pincode),
-      city_id,
-      district_id,
-      state_id,
-      created_by || null,
-    ],
-  );
-
-  return result.rows[0];
 };
 
+// 6. GET HUBS
 const getHubs = async () => {
   try {
-    const result = await pool.query(`
-      SELECT
-        h.hubid AS id,
-        h.hubname AS hub_name,
-        h.hubpincode AS pincode,
-        h.is_active,
-        COALESCE(
-          (
-            SELECT json_agg(
-              json_build_object(
-                'route_id', hr.hubrouteid,
-                'pincode', hr.hubroutepincode,
-                'area_name', hr.hubroutename,
-                'city_name', hr.hubroutename
-              )
-              ORDER BY hr.hubrouteid
-            )
-            FROM hubroute hr
-            WHERE hr.hubid = h.hubid
-          ),
-          '[]'::json
-        ) AS routes
-      FROM hubs h
-      ORDER BY h.hubid DESC
-    `);
+    const result = await pool.query(`SELECT * FROM public.fun_web_get_hubs()`);
 
     return result.rows;
   } catch (error) {
@@ -232,55 +131,32 @@ const getHubs = async () => {
   }
 };
 
+// 7. GET HUB BY ID
 const getHubById = async (hubId) => {
   const result = await pool.query(
-    `
-    SELECT
-      h.hubid AS id,
-      h.hubname AS hub_name,
-      h.hubpincode AS pincode,
-      h.is_active,
-      h.created_at,
-      h.updated_at,
-      COALESCE(
-        (
-          SELECT json_agg(
-            json_build_object(
-              'route_id', hr.hubrouteid,
-              'pincode', hr.hubroutepincode,
-              'city_name', hr.hubroutename
-            )
-          )
-          FROM hubroute hr
-          WHERE hr.hubid = h.hubid
-        ),
-        '[]'::json
-      ) AS routes
-    FROM hubs h
-    WHERE h.hubid = $1
-  `,
+    `SELECT * FROM public.fun_web_get_hub_by_id($1)`,
     [hubId],
   );
+
   return result.rows[0] || null;
 };
 
+// 8. GENERATE HUB ID
 const generateHubId = async (client) => {
-  const result = await client.query(`
-    SELECT hubid
-    FROM hubs
-    WHERE hubid ~ '^HUB[0-9]+$'
-    ORDER BY CAST(SUBSTRING(hubid FROM 4) AS INTEGER) DESC
-    LIMIT 1
-  `);
-  if (result.rows.length === 0) return "HUB001";
-  const lastNumber = parseInt(result.rows[0].hubid.replace("HUB", ""), 10);
-  return `HUB${String(lastNumber + 1).padStart(3, "0")}`;
+  const result = await client.query(
+    `SELECT public.fun_web_generate_hub_id() AS hubid`,
+  );
+
+  return result.rows[0].hubid;
 };
 
+// 9. CREATE HUB
 const createHub = async (hubData) => {
   const client = await pool.connect();
+
   try {
     await client.query("BEGIN");
+
     const { hubName: requestedHubName, pincodes, isActive = 1 } = hubData;
 
     const activeValue =
@@ -293,6 +169,7 @@ const createHub = async (hubData) => {
     if (!pincodes || !Array.isArray(pincodes) || pincodes.length === 0) {
       throw new Error("At least one pincode must be selected");
     }
+
     const areaName = String(
       pincodes[0].area_name || pincodes[0].name || pincodes[0].areaName || "",
     ).trim();
@@ -307,90 +184,62 @@ const createHub = async (hubData) => {
 
     // const areaName = String(pincodes[0].name ?? "").trim();
     // const hubName = areaName || String(requestedHubName ?? "").trim();
-    if (!hubName) throw new Error("Hub name or pincode area name is required");
+
+    if (!hubName) {
+      throw new Error("Hub name or pincode area name is required");
+    }
 
     const primaryPincode = String(pincodes[0].pincode ?? "").trim();
-    if (!primaryPincode) throw new Error("Selected pincode is required");
+
+    if (!primaryPincode) {
+      throw new Error("Selected pincode is required");
+    }
+
     const nonPrimaryPincodes = pincodes.slice(1);
 
-    const existingCheck = await client.query(
-      `
-      SELECT h.hubid, h.hubname, h.hubpincode
-      FROM hubs h
-      LEFT JOIN hubroute hr ON hr.hubid = h.hubid
-      WHERE h.hubpincode = $1 OR hr.hubroutepincode = $1
-      LIMIT 1
-    `,
-      [primaryPincode],
-    );
+    const routes = nonPrimaryPincodes.map((routeItem, i) => {
+      const routeName =
+        routeItem.area_name ||
+        routeItem.name ||
+        routeItem.areaName ||
+        routeItem.city_name ||
+        `${hubName} Route ${i + 1}`;
 
-    if (existingCheck.rows.length > 0) {
-      const existing = existingCheck.rows[0];
-      throw new Error(
-        `Pincode ${primaryPincode} is already assigned to hub "${existing.hubname}" (${existing.hubid}).`,
-      );
-    }
+      const routePincode = String(routeItem.pincode).trim();
 
-    const hubId = await generateHubId(client);
+      return {
+        route_name: routeName,
+        route_pincode: routePincode,
+      };
+    });
 
     const hubResult = await client.query(
-      `
-      INSERT INTO hubs (hubid, hubname, hubpincode, is_active, created_at, updated_at)
-      VALUES ($1, $2, $3, $4, NOW(), NOW())
-      RETURNING hubid AS id, hubname AS hub_name, hubpincode AS pincode, is_active, created_at, updated_at
-    `,
-      [hubId, hubName.trim(), primaryPincode, activeValue],
+      `SELECT * FROM public.fun_web_create_hub($1, $2, $3, $4)`,
+      [hubName.trim(), primaryPincode, activeValue, JSON.stringify(routes)],
     );
 
-    if (nonPrimaryPincodes.length > 0) {
-      let baseRouteCount = 1;
-      const lastRouteRes = await client.query(`
-        SELECT hubrouteid FROM hubroute WHERE hubrouteid ~ '^HR[0-9]+$' 
-        ORDER BY CAST(SUBSTRING(hubrouteid FROM 3) AS INTEGER) DESC LIMIT 1
-      `);
-      if (lastRouteRes.rows.length > 0) {
-        baseRouteCount =
-          parseInt(lastRouteRes.rows[0].hubrouteid.replace("HR", ""), 10) + 1;
-      }
-
-      for (let i = 0; i < nonPrimaryPincodes.length; i++) {
-        const routeItem = nonPrimaryPincodes[i];
-        const routeId = `HR${String(baseRouteCount + i).padStart(3, "0")}`;
-        // const routeName =
-        //   routeItem.name || routeItem.city_name || `${hubName} Route ${i + 1}`;
-        const routeName =
-          routeItem.area_name ||
-          routeItem.name ||
-          routeItem.areaName ||
-          routeItem.city_name ||
-          `${hubName} Route ${i + 1}`;
-        const routePincode = String(routeItem.pincode).trim();
-
-        await client.query(
-          `
-          INSERT INTO hubroute (hubrouteid, hubroutename, hubroutepincode, hubid, is_active, created_at, updated_at)
-          VALUES ($1, $2, $3, $4, $5, NOW(), NOW())
-        `,
-          [routeId, routeName, routePincode, hubId, activeValue],
-        );
-      }
-    }
-
     await client.query("COMMIT");
+
     console.log(
       "SUCCESSFULLY COMMITTED HUB TO DATABASE:",
       hubResult.rows[0].id,
-    ); // <-- ADD THIS
+    );
+
     return hubResult.rows[0];
   } catch (error) {
     void logException(error);
+
     await client.query("ROLLBACK");
-    console.error("CREATE HUB TRANSACTION FAILED:", error.message); // <-- ADD THIS
+
+    console.error("CREATE HUB TRANSACTION FAILED:", error.message);
+
     throw error;
   } finally {
     client.release();
   }
 };
+
+// 10. UPDATE HUB
 const updateHub = async (hubId, hubData) => {
   const client = await pool.connect();
 
@@ -412,6 +261,7 @@ const updateHub = async (hubId, hubData) => {
 
     // const areaName = String(pincodes[0].name ?? "").trim();
     // const hubName = areaName || String(requestedHubName ?? "").trim();
+
     const areaName = String(
       pincodes[0].area_name || pincodes[0].name || pincodes[0].areaName || "",
     ).trim();
@@ -436,119 +286,61 @@ const updateHub = async (hubId, hubData) => {
 
     const nonPrimaryPincodes = pincodes.slice(1);
 
-    const existingCheck = await client.query(
-      `
-      SELECT h.hubid, h.hubname, h.hubpincode
-      FROM hubs h
-      LEFT JOIN hubroute hr ON hr.hubid = h.hubid
-      WHERE (h.hubpincode = $1 OR hr.hubroutepincode = $1)
-        AND h.hubid != $2
-      LIMIT 1
-      `,
-      [primaryPincode, hubId],
-    );
+    const routes = nonPrimaryPincodes.map((routeItem, i) => {
+      const routeName =
+        routeItem.area_name ||
+        routeItem.name ||
+        routeItem.areaName ||
+        routeItem.city_name ||
+        `${hubName} Route ${i + 1}`;
 
-    if (existingCheck.rows.length > 0) {
-      const existing = existingCheck.rows[0];
+      const routePincode = String(routeItem.pincode ?? "").trim();
 
-      throw new Error(
-        `Pincode ${primaryPincode} is already assigned to another hub "${existing.hubname}" (${existing.hubid}).`,
-      );
-    }
+      return {
+        route_name: routeName,
+        route_pincode: routePincode,
+      };
+    });
 
     const hubResult = await client.query(
-      `
-      UPDATE hubs
-      SET hubname = $1,
-          hubpincode = $2,
-          is_active = $3,
-          updated_at = NOW()
-      WHERE hubid = $4
-      RETURNING hubid AS id, hubname AS hub_name, hubpincode AS pincode,
-                is_active, created_at, updated_at
-      `,
-      [hubName, primaryPincode, activeValue, hubId],
+      `SELECT * FROM public.fun_web_update_hub($1, $2, $3, $4, $5)`,
+      [hubId, hubName, primaryPincode, activeValue, JSON.stringify(routes)],
     );
 
-    if (hubResult.rows.length === 0) {
-      throw new Error("Hub not found");
-    }
-
-    // Remove the hub's existing routes.
-    await client.query(`DELETE FROM hubroute WHERE hubid = $1`, [hubId]);
-
-    if (nonPrimaryPincodes.length > 0) {
-      let baseRouteCount = 1;
-
-      const lastRouteRes = await client.query(`
-        SELECT hubrouteid
-        FROM hubroute
-        WHERE hubrouteid ~ '^HR[0-9]+$'
-        ORDER BY CAST(SUBSTRING(hubrouteid FROM 3) AS INTEGER) DESC
-        LIMIT 1
-      `);
-
-      if (lastRouteRes.rows.length > 0) {
-        baseRouteCount =
-          parseInt(lastRouteRes.rows[0].hubrouteid.replace("HR", ""), 10) + 1;
-      }
-
-      for (let i = 0; i < nonPrimaryPincodes.length; i++) {
-        const routeItem = nonPrimaryPincodes[i];
-        const routeId = `HR${String(baseRouteCount + i).padStart(3, "0")}`;
-
-        // const routeName =
-        //   routeItem.name || routeItem.city_name || `${hubName} Route ${i + 1}`;
-        const routeName =
-          routeItem.area_name ||
-          routeItem.name ||
-          routeItem.areaName ||
-          routeItem.city_name ||
-          `${hubName} Route ${i + 1}`;
-        const routePincode = String(routeItem.pincode ?? "").trim();
-
-        if (!routePincode) {
-          throw new Error(`Pincode is missing for route ${i + 1}`);
-        }
-
-        await client.query(
-          `
-          INSERT INTO hubroute (
-            hubrouteid, hubroutename, hubroutepincode,
-            hubid, is_active, created_at, updated_at
-          )
-          VALUES ($1, $2, $3, $4, $5, NOW(), NOW())
-          `,
-          [routeId, routeName, routePincode, hubId, activeValue],
-        );
-      }
-    }
-
     await client.query("COMMIT");
+
     return hubResult.rows[0];
   } catch (error) {
     void logException(error);
+
     await client.query("ROLLBACK");
+
     throw error;
   } finally {
     client.release();
   }
 };
 
+// 11. DELETE HUB
 const deleteHub = async (hubId) => {
   const client = await pool.connect();
+
   try {
     await client.query("BEGIN");
-    await client.query(`DELETE FROM hubroute WHERE hubid = $1`, [hubId]);
+
     const result = await client.query(
-      `DELETE FROM hubs WHERE hubid = $1 RETURNING hubid AS id`,
+      `SELECT * FROM public.fun_web_delete_hub($1)`,
       [hubId],
     );
+
     await client.query("COMMIT");
+
     return result.rows[0] || null;
   } catch (error) {
     void logException(error);
+
     await client.query("ROLLBACK");
+
     throw error;
   } finally {
     client.release();

@@ -1,4 +1,3 @@
-
 const { logException } = require("../utils/exceptionLogger.js");
 const pool = require("../../db");
 const { getUnitLitres } = require("../services/membershipCheckoutService");
@@ -15,17 +14,10 @@ const calculateOrderLitres = async (itemIds, quantities, client = pool) => {
 
   const result = await client.query(
     `
-    SELECT
-      item.item_id,
-      item.quantity,
-      product.weight
-    FROM unnest($1::integer[], $2::integer[])
-      WITH ORDINALITY AS item(item_id, quantity, ordinality)
-    LEFT JOIN lkp_products product
-      ON product.id = item.item_id
-    ORDER BY item.ordinality
+    SELECT *
+    FROM public.fun_mob_calculate_order_litres($1, $2)
     `,
-    [itemIds, quantities]
+    [itemIds, quantities],
   );
 
   if (
@@ -33,20 +25,19 @@ const calculateOrderLitres = async (itemIds, quantities, client = pool) => {
     result.rows.some((row) => row.weight === null)
   ) {
     throw new Error(
-      "Order products are unavailable; membership usage cannot be reconciled"
+      "Order products are unavailable; membership usage cannot be reconciled",
     );
   }
 
   return result.rows.reduce(
-    (total, row) =>
-      total + Number(row.quantity) * getUnitLitres(row.weight),
-    0
+    (total, row) => total + Number(row.quantity) * getUnitLitres(row.weight),
+    0,
   );
 };
 
 const extractMembershipOrderId = (description) => {
   const match = String(description || "").match(
-    /\[membership-order:([^\]]+)\]/
+    /\[membership-order:([^\]]+)\]/,
   );
 
   if (!match) {
@@ -70,11 +61,7 @@ const extractMembershipOrderId = (description) => {
  * user_memberships.user_id now stores the PUBLIC user_login.user_id.
  */
 const resolvePublicUserId = async (userId, client = pool) => {
-  if (
-    userId === null ||
-    userId === undefined ||
-    userId === ""
-  ) {
+  if (userId === null || userId === undefined || userId === "") {
     return null;
   }
 
@@ -89,15 +76,10 @@ const resolvePublicUserId = async (userId, client = pool) => {
    */
   const publicResult = await client.query(
     `
-    SELECT
-      id,
-      user_id
-    FROM user_login
-    WHERE user_id = $1
-      AND is_active = 1
-    LIMIT 1
-    `,
-    [value]
+  SELECT *
+  FROM public.fun_mob_membership_resolve_public_user_id($1)
+  `,
+    [value],
   );
 
   if (publicResult.rows[0]) {
@@ -112,15 +94,10 @@ const resolvePublicUserId = async (userId, client = pool) => {
   if (/^\d+$/.test(value)) {
     const internalResult = await client.query(
       `
-      SELECT
-        id,
-        user_id
-      FROM user_login
-      WHERE id = $1
-        AND is_active = 1
-      LIMIT 1
-      `,
-      [Number(value)]
+  SELECT *
+  FROM public.fun_mob_membership_resolve_internal_user_id($1)
+  `,
+      [Number(value)],
     );
 
     if (internalResult.rows[0]) {
@@ -130,7 +107,6 @@ const resolvePublicUserId = async (userId, client = pool) => {
 
   return null;
 };
-
 
 /**
  * Create a new membership.
@@ -153,37 +129,30 @@ const createMembership = async ({
   client: suppliedClient = null,
 }) => {
   const ownsClient = suppliedClient == null;
-  const client = suppliedClient || await pool.connect();
+  const client = suppliedClient || (await pool.connect());
 
   try {
     if (ownsClient) {
       await client.query("BEGIN");
     }
 
-    const resolvedPublicUserId = await resolvePublicUserId(
-      userId,
-      client
-    );
+    const resolvedPublicUserId = await resolvePublicUserId(userId, client);
 
     if (!resolvedPublicUserId) {
       throw new Error("User not found");
     }
 
     if (paymentId !== null && paymentId !== undefined) {
-      await client.query(
-        "SELECT pg_advisory_xact_lock(hashtext($1))",
-        [`MEMBERSHIP_PAYMENT:${paymentId}`]
-      );
+      await client.query("SELECT public.fun_mob_membership_advisory_lock($1)", [
+        `MEMBERSHIP_PAYMENT:${paymentId}`,
+      ]);
 
       const existingResult = await client.query(
         `
-        SELECT *
-        FROM user_memberships
-        WHERE payment_id = $1
-        LIMIT 1
-        FOR UPDATE
-        `,
-        [paymentId]
+  SELECT *
+  FROM public.fun_mob_get_membership_by_payment_id($1)
+  `,
+        [paymentId],
       );
       const existingMembership = existingResult.rows[0];
 
@@ -193,51 +162,32 @@ const createMembership = async ({
           Number(existingMembership.plan_id) !== Number(planId)
         ) {
           throw new Error(
-            "Payment is already associated with a different membership"
+            "Payment is already associated with a different membership",
           );
         }
 
         if (ownsClient) {
-  await client.query("COMMIT");
-}
+          await client.query("COMMIT");
+        }
 
-return existingMembership;
+        return existingMembership;
       }
     }
 
     await client.query(
       `
-      UPDATE user_memberships
-      SET
-        status = 'EXPIRED',
-        is_active = 0,
-        updated_at = NOW()
-      WHERE user_id = $1
-        AND status = 'ACTIVE'
-      `,
-      [resolvedPublicUserId]
+  SELECT public.fun_mob_expire_existing_memberships($1)
+  `,
+      [resolvedPublicUserId],
     );
 
     const result = await client.query(
       `
-      INSERT INTO user_memberships
-      (
-        user_id,
-        plan_id,
-        payment_id,
-        wallet_balance,
-        discount_percent,
-        monthly_claim,
-        expiry_date,
-        terms_and_conditions,
-        assigned_by,
-        assigned_role,
-        referral_code,
-        is_active
-      )
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,1)
-      RETURNING *
-      `,
+  SELECT *
+  FROM public.fun_mob_create_membership(
+    $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11
+  )
+  `,
       [
         resolvedPublicUserId,
         planId,
@@ -250,7 +200,7 @@ return existingMembership;
         assignedBy,
         assignedRole,
         referralCode,
-      ]
+      ],
     );
 
     if (ownsClient) {
@@ -258,20 +208,19 @@ return existingMembership;
     }
 
     return result.rows[0];
-} catch (error) {
-  void logException(error);
-  if (ownsClient) {
-    await client.query("ROLLBACK");
-  }
+  } catch (error) {
+    void logException(error);
+    if (ownsClient) {
+      await client.query("ROLLBACK");
+    }
 
-  throw error;
-} finally {
-  if (ownsClient) {
-    client.release();
+    throw error;
+  } finally {
+    if (ownsClient) {
+      client.release();
+    }
   }
-}
 };
-
 
 /**
  * Get active membership.
@@ -288,39 +237,17 @@ return existingMembership;
  * Sept 27 12:00 AM -> 364 days
  */
 const getActiveMembership = async (userId) => {
-  const resolvedPublicUserId =
-    await resolvePublicUserId(userId);
+  const resolvedPublicUserId = await resolvePublicUserId(userId);
 
   if (!resolvedPublicUserId) {
     return null;
   }
-
   const result = await pool.query(
     `
-    SELECT
-      um.*,
-      sp.plan_name,
-      sp.plan_price,
-      sp.wallet_bonus,
-      sp.discount_percentage,
-      sp.monthly_claim,
-      sp.monthly_limit_litres,
-      sp.validity_months
-    FROM user_memberships um
-
-    INNER JOIN lkp_subscription_plans sp
-      ON sp.id = um.plan_id
-
-    WHERE
-      um.user_id = $1
-      AND um.status = 'ACTIVE'
-      AND um.is_active = 1
-
-    ORDER BY um.id DESC
-
-    LIMIT 1
-    `,
-    [resolvedPublicUserId]
+  SELECT *
+  FROM public.fun_mob_get_active_membership($1)
+  `,
+    [resolvedPublicUserId],
   );
 
   if (result.rows.length === 0) {
@@ -343,28 +270,22 @@ const getActiveMembership = async (userId) => {
    * rather than 24 hours after membership purchase.
    */
 
-  const todayIST = new Intl.DateTimeFormat(
-    "en-CA",
-    {
-      timeZone: "Asia/Kolkata",
-      year: "numeric",
-      month: "2-digit",
-      day: "2-digit"
-    }
-  ).format(new Date());
+  const todayIST = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Kolkata",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(new Date());
 
   /*
    * Convert expiry_date to an IST calendar date.
    */
-  const expiryIST = new Intl.DateTimeFormat(
-    "en-CA",
-    {
-      timeZone: "Asia/Kolkata",
-      year: "numeric",
-      month: "2-digit",
-      day: "2-digit"
-    }
-  ).format(new Date(membership.expiry_date));
+  const expiryIST = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Kolkata",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(new Date(membership.expiry_date));
 
   /*
    * Convert YYYY-MM-DD into UTC midnight.
@@ -375,12 +296,10 @@ const getActiveMembership = async (userId) => {
   const todayDate = new Date(`${todayIST}T00:00:00Z`);
   const expiryDate = new Date(`${expiryIST}T00:00:00Z`);
 
-  const millisecondsPerDay =
-    1000 * 60 * 60 * 24;
+  const millisecondsPerDay = 1000 * 60 * 60 * 24;
 
   let daysRemaining = Math.ceil(
-    (expiryDate.getTime() - todayDate.getTime()) /
-      millisecondsPerDay
+    (expiryDate.getTime() - todayDate.getTime()) / millisecondsPerDay,
   );
 
   /*
@@ -394,14 +313,9 @@ const getActiveMembership = async (userId) => {
   if (daysRemaining <= 0) {
     await pool.query(
       `
-      UPDATE user_memberships
-      SET
-        status = 'EXPIRED',
-        updated_at = NOW()
-      WHERE id = $1
-        AND status = 'ACTIVE'
-      `,
-      [membership.id]
+    SELECT public.fun_mob_expire_membership($1)
+    `,
+      [membership.id],
     );
 
     return null;
@@ -414,98 +328,49 @@ const getActiveMembership = async (userId) => {
    */
   return {
     ...membership,
-    days_remaining: daysRemaining
+    days_remaining: daysRemaining,
   };
 };
-
 
 /**
  * Get membership wallet and transactions.
  */
 const getMembershipWallet = async (userId) => {
-  const resolvedPublicUserId =
-    await resolvePublicUserId(userId);
+  const resolvedPublicUserId = await resolvePublicUserId(userId);
 
   if (!resolvedPublicUserId) {
     return null;
   }
-
   const membershipResult = await pool.query(
     `
-    SELECT
-      um.id AS membership_id,
-      um.user_id,
-      um.status,
-      um.wallet_balance,
-      um.monthly_claim,
-      um.monthly_claim_used,
-      um.expiry_date,
-
-      sp.plan_name,
-      sp.plan_price,
-      sp.wallet_bonus,
-      sp.discount_percentage,
-      sp.monthly_claim AS plan_monthly_claim
-
-    FROM user_memberships um
-
-    INNER JOIN lkp_subscription_plans sp
-      ON sp.id = um.plan_id
-
-    WHERE
-      um.user_id = $1
-      AND um.status = 'ACTIVE'
-
-    ORDER BY um.id DESC
-
-    LIMIT 1
-    `,
-    [resolvedPublicUserId]
+  SELECT *
+  FROM public.fun_mob_get_membership_wallet($1)
+  `,
+    [resolvedPublicUserId],
   );
 
   if (membershipResult.rows.length === 0) {
     return null;
   }
 
-  const membership =
-    membershipResult.rows[0];
+  const membership = membershipResult.rows[0];
 
-  const membershipMarker =
-    `[membership-id:${membership.membership_id}]`;
+  const membershipMarker = `[membership-id:${membership.membership_id}]`;
   const transactionRows = (
     await pool.query(
       `
-      SELECT
-        wt.id,
-        wt.transaction_type,
-        wt.benefit_amount AS amount,
-        wt.wallet_balance_after AS balance_after,
-        wt.description,
-        wt.created_at
-      FROM wallet_transactions wt
-      WHERE wt.user_id = $1
-        AND wt.benefit_type IN ('MEMBERSHIP_CLAIM', 'MEMBERSHIP_USAGE')
-        AND wt.transaction_type = 'DEBIT'
-        AND wt.status = 'COMPLETED'
-        AND wt.is_active = 1
-        AND POSITION($2 IN wt.description) > 0
-      ORDER BY wt.created_at DESC, wt.id DESC
-      `,
-      [resolvedPublicUserId, membershipMarker]
+    SELECT *
+    FROM public.fun_mob_get_membership_wallet_transactions($1, $2)
+    `,
+      [resolvedPublicUserId, membershipMarker],
     )
   ).rows;
 
-  const walletBonus =
-    Number(membership.wallet_bonus || 0);
+  const walletBonus = Number(membership.wallet_bonus || 0);
 
-  const walletBalance =
-    Number(membership.wallet_balance || 0);
+  const walletBalance = Number(membership.wallet_balance || 0);
 
-  const usedWalletAmount =
-    Math.max(
-      0,
-      walletBonus - walletBalance
-    );
+  const usedWalletAmount = Math.max(0, walletBonus - walletBalance);
 
   return {
     membership: {
@@ -520,8 +385,7 @@ const getMembershipWallet = async (userId) => {
 
       planName: membership.plan_name,
 
-      planPrice:
-        Number(membership.plan_price || 0),
+      planPrice: Number(membership.plan_price || 0),
 
       walletBonus,
 
@@ -529,56 +393,35 @@ const getMembershipWallet = async (userId) => {
 
       usedWalletAmount,
 
-      monthlyClaim:
-        Number(
-          membership.monthly_claim ||
-          membership.plan_monthly_claim ||
-          0
-        ),
+      monthlyClaim: Number(
+        membership.monthly_claim || membership.plan_monthly_claim || 0,
+      ),
 
-      monthlyClaimUsed:
-        Number(
-          membership.monthly_claim_used || 0
-        ),
+      monthlyClaimUsed: Number(membership.monthly_claim_used || 0),
 
-      discountPercentage:
-        Number(
-          membership.discount_percentage || 0
-        ),
+      discountPercentage: Number(membership.discount_percentage || 0),
 
-      expiryDate:
-        membership.expiry_date
+      expiryDate: membership.expiry_date,
     },
 
     historyAvailable: true,
-    transactions:
-      transactionRows.map(
-        (transaction) => ({
-          id: transaction.id,
+    transactions: transactionRows.map((transaction) => ({
+      id: transaction.id,
 
-          orderId: extractMembershipOrderId(transaction.description),
+      orderId: extractMembershipOrderId(transaction.description),
 
-          type:
-            transaction.transaction_type,
+      type: transaction.transaction_type,
 
-          amount:
-            Number(transaction.amount),
+      amount: Number(transaction.amount),
 
-          balanceAfter:
-            Number(
-              transaction.balance_after
-            ),
+      balanceAfter: Number(transaction.balance_after),
 
-          description:
-            transaction.description,
+      description: transaction.description,
 
-          createdAt:
-            transaction.created_at
-        })
-      )
+      createdAt: transaction.created_at,
+    })),
   };
 };
-
 
 /**
  * Update membership usage after an order.
@@ -594,7 +437,7 @@ const updateMembershipUsage = async ({
   litresUsed,
   walletUsed,
   orderId,
-  client: suppliedClient = null
+  client: suppliedClient = null,
 }) => {
   const cleanMembershipId = Number(membershipId);
   const cleanLitresUsed = Number(litresUsed);
@@ -603,7 +446,7 @@ const updateMembershipUsage = async ({
 
   if (!Number.isInteger(cleanMembershipId) || cleanMembershipId <= 0) {
     throw new Error(
-      "The membership used at checkout must be explicitly identified"
+      "The membership used at checkout must be explicitly identified",
     );
   }
 
@@ -621,7 +464,7 @@ const updateMembershipUsage = async ({
   }
 
   const ownsClient = suppliedClient === null;
-  const client = suppliedClient || await pool.connect();
+  const client = suppliedClient || (await pool.connect());
 
   try {
     if (ownsClient) {
@@ -632,101 +475,63 @@ const updateMembershipUsage = async ({
      * Resolve PUBLIC membership ID inside the same
      * transaction/connection.
      */
-    const resolvedPublicUserId =
-      await resolvePublicUserId(
-        userId,
-        client
-      );
+    const resolvedPublicUserId = await resolvePublicUserId(userId, client);
 
     if (!resolvedPublicUserId) {
       throw new Error("User not found");
     }
 
-
     /*
      * Lock the active membership.
      */
-    const membershipResult =
-      await client.query(
-        `
-        SELECT
-          id,
-          wallet_balance,
-          monthly_claim,
-          monthly_claim_used
-        FROM user_memberships
-        WHERE
-          id = $1
-          AND
-          user_id = $2
-          AND status = 'ACTIVE'
-          AND is_active = 1
-        FOR UPDATE
-        `,
-        [cleanMembershipId, resolvedPublicUserId]
-      );
+    const membershipResult = await client.query(
+      `
+    SELECT *
+    FROM public.fun_mob_lock_membership_for_usage($1, $2)
+    `,
+      [cleanMembershipId, resolvedPublicUserId],
+    );
 
-    if (
-      membershipResult.rows.length === 0
-    ) {
-      throw new Error(
-        "Active membership not found"
-      );
+    if (membershipResult.rows.length === 0) {
+      throw new Error("Active membership not found");
     }
 
-    const membership =
-      membershipResult.rows[0];
+    const membership = membershipResult.rows[0];
 
     if (!membership) {
       throw new Error(
-        "The membership used at checkout is not active for this user"
+        "The membership used at checkout is not active for this user",
       );
     }
 
-    const referenceMarker =
-      ` [membership-reference:${JSON.stringify([
-        cleanMembershipId,
-        cleanOrderId,
-      ])}]`;
-    const usageMarker =
-      ` [membership-usage:${JSON.stringify([
-        cleanLitresUsed,
-        cleanWalletUsed,
-      ])}]`;
-    const membershipMarker =
-      `[membership-id:${cleanMembershipId}]`;
-    const orderMarker =
-      `[membership-order:${encodeURIComponent(cleanOrderId)}]`;
+    const referenceMarker = ` [membership-reference:${JSON.stringify([
+      cleanMembershipId,
+      cleanOrderId,
+    ])}]`;
+    const usageMarker = ` [membership-usage:${JSON.stringify([
+      cleanLitresUsed,
+      cleanWalletUsed,
+    ])}]`;
+    const membershipMarker = `[membership-id:${cleanMembershipId}]`;
+    const orderMarker = `[membership-order:${encodeURIComponent(cleanOrderId)}]`;
     const benefitType =
-      cleanWalletUsed > 0
-        ? "MEMBERSHIP_CLAIM"
-        : "MEMBERSHIP_USAGE";
+      cleanWalletUsed > 0 ? "MEMBERSHIP_CLAIM" : "MEMBERSHIP_USAGE";
 
     if (cleanLitresUsed > 0 || cleanWalletUsed > 0) {
-      await client.query(
-        "SELECT pg_advisory_xact_lock(hashtext($1))",
-        [
-          `MEMBERSHIP_USAGE:${JSON.stringify([
-            resolvedPublicUserId,
-            cleanMembershipId,
-            cleanOrderId,
-          ])}`,
-        ]
-      );
+      await client.query("SELECT public.fun_mob_membership_advisory_lock($1)", [
+        `MEMBERSHIP_USAGE:${JSON.stringify([
+          resolvedPublicUserId,
+          cleanMembershipId,
+          cleanOrderId,
+        ])}`,
+      ]);
 
       const duplicateResult = await client.query(
         `
-        SELECT id, benefit_type, benefit_amount, description
-        FROM wallet_transactions
-        WHERE user_id = $1
-          AND benefit_type IN ('MEMBERSHIP_CLAIM', 'MEMBERSHIP_USAGE')
-          AND transaction_type = 'DEBIT'
-          AND status = 'COMPLETED'
-          AND is_active = 1
-          AND RIGHT(description, LENGTH($2)) = $2
-        LIMIT 1
-        `,
-        [resolvedPublicUserId, referenceMarker]
+  SELECT *
+  FROM public.fun_mob_check_duplicate_membership_usage($1, $2)
+  `,
+        [resolvedPublicUserId, referenceMarker],
       );
 
       const existingUsage = duplicateResult.rows[0];
@@ -737,7 +542,7 @@ const updateMembershipUsage = async ({
           !String(existingUsage.description || "").includes(usageMarker)
         ) {
           throw new Error(
-            "Membership usage retry does not match the recorded order usage"
+            "Membership usage retry does not match the recorded order usage",
           );
         }
 
@@ -761,64 +566,30 @@ const updateMembershipUsage = async ({
     /*
      * Update membership usage.
      */
-    const result =
-      await client.query(
-        `
-        UPDATE user_memberships
-        SET
-          used_litres =
-            used_litres + $1,
+    const result = await client.query(
+      `
+    SELECT *
+    FROM public.fun_mob_update_membership_usage(
+      $1,$2,$3,$4
+    )
+    `,
+      [cleanLitresUsed, cleanWalletUsed, membership.id, resolvedPublicUserId],
+    );
 
-          monthly_claim_used =
-            monthly_claim_used + $2,
-
-          wallet_balance =
-            wallet_balance - $2,
-
-          updated_at = NOW(),
-          updated_by = $4
-
-        WHERE id = $3
-          AND is_active = 1
-
-        RETURNING *;
-        `,
-        [
-          cleanLitresUsed,
-          cleanWalletUsed,
-          membership.id,
-          resolvedPublicUserId
-        ]
-      );
-
-    const updatedMembership =
-      result.rows[0];
+    const updatedMembership = result.rows[0];
 
     if (!updatedMembership) {
       throw new Error("Membership usage update failed");
     }
 
-if (cleanWalletUsed > 0) {
-  // Record only actual membership wallet deductions.
-  await client.query(
+    if (cleanWalletUsed > 0) {
+      // Record only actual membership wallet deductions.
+      await client.query(
         `
-        INSERT INTO wallet_transactions
-        (
-          transaction_type,
-          description,
-          created_by,
-          user_id,
-          wallet_id,
-          benefit_percentage,
-          benefit_amount,
-          benefited_by,
-          benefit_type,
-          status,
-          wallet_balance_after,
-          is_active
-        )
-        VALUES ($1, $2, $3, $4, NULL, 0, $5, NULL, $6, 'COMPLETED', $7, 1)
-        `,
+    SELECT public.fun_mob_insert_membership_usage_transaction(
+      $1,$2,$3,$4,$5,$6,$7
+    )
+    `,
         [
           "DEBIT",
           `Membership usage ${membershipMarker} ${orderMarker}${usageMarker}${referenceMarker}`,
@@ -827,7 +598,7 @@ if (cleanWalletUsed > 0) {
           cleanWalletUsed,
           benefitType,
           Number(updatedMembership.wallet_balance),
-        ]
+        ],
       );
     }
 
@@ -836,14 +607,12 @@ if (cleanWalletUsed > 0) {
     }
 
     return updatedMembership;
-
   } catch (error) {
     void logException(error);
     if (ownsClient) {
       await client.query("ROLLBACK");
     }
     throw error;
-
   } finally {
     if (ownsClient) {
       client.release();
@@ -851,39 +620,26 @@ if (cleanWalletUsed > 0) {
   }
 };
 
-
 /**
  * Reset monthly membership benefits.
  */
-const resetMonthlyBenefits = async (
-  membershipId
-) => {
+const resetMonthlyBenefits = async (membershipId) => {
   const result = await pool.query(
     `
-    UPDATE user_memberships
-    SET
-      used_litres = 0,
-      monthly_claim_used = 0,
-      last_reset_date = CURRENT_DATE,
-      updated_at = NOW()
-    WHERE id = $1
-    RETURNING *;
+    SELECT *
+    FROM public.fun_mob_reset_monthly_benefits($1)
     `,
-    [membershipId]
+    [membershipId],
   );
 
   return result.rows[0];
 };
 
-
 /**
  * Check whether monthly benefits need reset.
  */
-const checkAndResetMonthlyBenefits = async (
-  userId
-) => {
-  const membership =
-    await getActiveMembership(userId);
+const checkAndResetMonthlyBenefits = async (userId) => {
+  const membership = await getActiveMembership(userId);
 
   if (!membership) {
     return null;
@@ -891,33 +647,24 @@ const checkAndResetMonthlyBenefits = async (
 
   const today = new Date();
 
-  const lastReset =
-    new Date(
-      membership.last_reset_date
-    );
+  const lastReset = new Date(membership.last_reset_date);
 
   const monthChanged =
-    today.getMonth() !==
-      lastReset.getMonth() ||
-    today.getFullYear() !==
-      lastReset.getFullYear();
+    today.getMonth() !== lastReset.getMonth() ||
+    today.getFullYear() !== lastReset.getFullYear();
 
   if (!monthChanged) {
     return membership;
   }
 
-  return await resetMonthlyBenefits(
-    membership.id
-  );
+  return await resetMonthlyBenefits(membership.id);
 };
-
 
 /**
  * Accept membership terms.
  */
 const acceptTerms = async (userId) => {
-  const resolvedPublicUserId =
-    await resolvePublicUserId(userId);
+  const resolvedPublicUserId = await resolvePublicUserId(userId);
 
   if (!resolvedPublicUserId) {
     throw new Error("User not found");
@@ -925,25 +672,18 @@ const acceptTerms = async (userId) => {
 
   const result = await pool.query(
     `
-    UPDATE user_memberships
-    SET
-      terms_and_conditions = 1
-    WHERE
-      user_id = $1
-    RETURNING *
+    SELECT *
+    FROM public.fun_mob_accept_membership_terms($1)
     `,
-    [resolvedPublicUserId]
+    [resolvedPublicUserId],
   );
 
   if (result.rows.length === 0) {
-    throw new Error(
-      "Membership record not found"
-    );
+    throw new Error("Membership record not found");
   }
 
   return result.rows[0];
 };
-
 
 module.exports = {
   createMembership,
@@ -953,5 +693,5 @@ module.exports = {
   updateMembershipUsage,
   acceptTerms,
   resetMonthlyBenefits,
-  checkAndResetMonthlyBenefits
+  checkAndResetMonthlyBenefits,
 };

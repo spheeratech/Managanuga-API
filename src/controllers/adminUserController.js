@@ -849,18 +849,7 @@ const updateUser = async (req, res) => {
       message: "User profile updated successfully",
       data: updatedUser,
     });
-    // } catch (error) {
-    //   void logException(error);
-    //   await client.query("ROLLBACK");
-    //   console.error("Update user error:", error);
-    //   return res.status(500).json({
-    //     success: false,
-    //     message: "Failed to update user",
-    //     error: error.message,
-    //   });
-    // } finally {
-    //   client.release();
-    // }
+
   } catch (error) {
     void logException(error);
 
@@ -868,13 +857,7 @@ const updateUser = async (req, res) => {
 
     console.error("Update user error:", error);
 
-    // ADDED: Handle invalid vendor hub selection
-    // if (error.statusCode === 400) {
-    //   return res.status(400).json({
-    //     success: false,
-    //     message: error.message,
-    //   });
-    // }
+  
     // Handle invalid or already assigned vendor hub
     if ([400, 409].includes(error.statusCode)) {
       return res.status(error.statusCode).json({
@@ -963,8 +946,6 @@ const deleteUser = async (req, res) => {
 
 module.exports = {
   createUser,
-  // getAllUsers,
-  // getUsersByVendorId,
   getUsersByUserId,
   updateUserStatus,
   loginUser,
