@@ -1,9 +1,9 @@
-
 const { logException } = require("../utils/exceptionLogger.js");
 const pool = require("../../db");
 const Membership = require("./Membership");
 
 const CUSTOMER_ROLES = ["CUSTOMER", "USER"];
+const BUSINESS_ROLES = ["VENDOR", "RESELLER"];
 
 const normalizeAmount = (value) => {
   const amount = Number(value);
@@ -23,6 +23,7 @@ const parseWalletReference = (description) => {
   if (marker) {
     try {
       const [referenceType, referenceId] = JSON.parse(marker[1]);
+
       if (typeof referenceType === "string" && referenceId != null) {
         return {
           referenceType,
@@ -48,7 +49,6 @@ const isOrderWalletReference = (referenceType) =>
   referenceType === "ORDER" ||
   referenceType === "ORDER_REFERRAL_REDEMPTION";
 
-
 const parseReferralAmount = (description) => {
   const marker = String(description || "").match(
     /\[referral-amount:([0-9]+(?:\.[0-9]{1,2})?)\]/
@@ -60,79 +60,25 @@ const parseReferralAmount = (description) => {
   return Number.isFinite(amount) && amount >= 0 ? amount : null;
 };
 
+// =====================================================
+// CUSTOMER WALLET HELPERS
+// =====================================================
 
 const ensureCustomerWallet = async (
   client,
   userId,
   benefitType = "MEMBERSHIP"
 ) => {
-  const allowedBenefitTypes = [
-    "MEMBERSHIP",
-    "CUSTOMER_REFERRAL",
-  ];
-
-  if (!allowedBenefitTypes.includes(benefitType)) {
-    throw new Error("Invalid customer wallet benefit type");
-  }
-
-  // Create the wallet if it does not exist
-  await client.query(
-    `
-    INSERT INTO user_wallet (
-      user_id,
-      benefit_type,
-      wallet_amount,
-      prev_balance,
-      current_balance,
-      created_by,
-      updated_by,
-      is_active
-    )
-    SELECT
-      ul.user_id,
-      $3,
-      0,
-      0,
-      0,
-      ul.user_id,
-      ul.user_id,
-      1
-    FROM user_login ul
-    INNER JOIN lkp_user_roles ur
-      ON ur.id = ul.role
-    WHERE ul.user_id = $1
-      AND ul.is_active = 1
-      AND UPPER(TRIM(ur.role_name)) = ANY($2::text[])
-    ON CONFLICT DO NOTHING
-    `,
-    [userId, CUSTOMER_ROLES, benefitType]
-  );
-
-  // Select the correct wallet
   const result = await client.query(
     `
-    SELECT
-      uw.wallet_id,
-      uw.user_id,
-      uw.benefit_type,
-      uw.wallet_amount,
-      uw.prev_balance,
-      uw.current_balance,
-      uw.created_at,
-      uw.updated_at
-    FROM user_wallet uw
-    INNER JOIN user_login ul
-      ON ul.user_id = uw.user_id
-    INNER JOIN lkp_user_roles ur
-      ON ur.id = ul.role
-    WHERE uw.user_id = $1
-      AND uw.benefit_type = $3
-      AND uw.is_active = 1
-      AND ul.is_active = 1
-      AND UPPER(TRIM(ur.role_name)) = ANY($2::text[])
-    FOR UPDATE OF uw
+    SELECT *
+    FROM fun_mob_wallet_ensure_customer_wallet(
+      $1::varchar,
+      $2::text[],
+      $3::varchar
+    )
     `,
-    [userId, CUSTOMER_ROLES, benefitType]
+    [String(userId).trim(), CUSTOMER_ROLES, benefitType]
   );
 
   const wallet = result.rows[0];
@@ -143,7 +89,6 @@ const ensureCustomerWallet = async (
 
   return wallet;
 };
-
 
 const findCustomerTransaction = async (
   client,
@@ -158,32 +103,15 @@ const findCustomerTransaction = async (
 ) => {
   const result = await client.query(
     `
-    SELECT
-      id,
-      user_id,
-      wallet_id,
-      transaction_type,
-      description,
-      benefit_amount,
-      benefit_percentage,
-      benefited_by,
-      benefit_type,
-      status,
-      wallet_balance_after,
-      created_at
-    FROM wallet_transactions
-    WHERE user_id = $1
-      AND wallet_id = $2
-      AND transaction_type = $3
-      AND benefit_type = $4
-      AND (
-        ($5::text IS NOT NULL AND RIGHT(description, LENGTH($5::text)) = $5::text)
-        OR ($6::text IS NOT NULL AND RIGHT(description, LENGTH($6::text)) = $6::text)
-      )
-      AND status = 'COMPLETED'
-      AND is_active = 1
-    ORDER BY id
-    LIMIT 1
+    SELECT *
+    FROM fun_mob_wallet_find_customer_transaction(
+      $1::varchar,
+      $2::bigint,
+      $3::varchar,
+      $4::varchar,
+      $5::text,
+      $6::text
+    )
     `,
     [
       userId,
@@ -213,44 +141,31 @@ const applyCustomerWalletTransaction = async (
 ) => {
   const cleanAmount = normalizeAmount(amount);
   const currentBalance = Number(wallet.current_balance);
-  if (!Number.isFinite(currentBalance) || currentBalance < 0) {
-  throw new Error("Invalid customer wallet balance");
-}
 
-  if (
-    transactionType === "DEBIT" &&
-    cleanAmount > currentBalance
-  ) {
+  if (!Number.isFinite(currentBalance) || currentBalance < 0) {
+    throw new Error("Invalid customer wallet balance");
+  }
+
+  if (transactionType === "DEBIT" && cleanAmount > currentBalance) {
     throw new Error("Insufficient wallet balance");
   }
 
-  const nextBalance = Math.round(
-    (
-      currentBalance +
-      (transactionType === "CREDIT" ? cleanAmount : -cleanAmount)
-    ) * 100
-  ) / 100;
+  const nextBalance =
+    Math.round(
+      (
+        currentBalance +
+        (transactionType === "CREDIT" ? cleanAmount : -cleanAmount)
+      ) * 100
+    ) / 100;
 
   const balanceResult = await client.query(
     `
-    UPDATE user_wallet
-    SET
-      prev_balance = current_balance,
-      current_balance = $1,
-      wallet_amount = $1,
-      updated_at = NOW(),
-      updated_by = $2
-    WHERE wallet_id = $3
-      AND user_id = $2
-      AND is_active = 1
-    RETURNING
-      wallet_id,
-      user_id,
-      wallet_amount,
-      prev_balance,
-      current_balance,
-      created_at,
-      updated_at
+    SELECT *
+    FROM fun_mob_wallet_update_customer_balance(
+      $1::numeric,
+      $2::varchar,
+      $3::bigint
+    )
     `,
     [nextBalance, userId, wallet.wallet_id]
   );
@@ -261,39 +176,22 @@ const applyCustomerWalletTransaction = async (
 
   const transactionResult = await client.query(
     `
-    INSERT INTO wallet_transactions
-    (
-      transaction_type,
-      description,
-      created_by,
-      user_id,
-      wallet_id,
-      benefit_percentage,
-      benefit_amount,
-      benefited_by,
-      benefit_type,
-      status,
-      wallet_balance_after
+    SELECT *
+    FROM fun_mob_wallet_insert_customer_transaction(
+      $1::varchar,
+      $2::text,
+      $3::varchar,
+      $4::bigint,
+      $5::numeric,
+      $6::numeric,
+      $7::varchar,
+      $8::varchar,
+      $9::numeric
     )
-    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'COMPLETED', $10)
-    RETURNING
-      id,
-      user_id,
-      wallet_id,
-      transaction_type,
-      description,
-      benefit_amount,
-      benefit_percentage,
-      benefited_by,
-      benefit_type,
-      status,
-      wallet_balance_after,
-      created_at
     `,
     [
       transactionType,
       description,
-      userId,
       userId,
       wallet.wallet_id,
       transactionType === "DEBIT" ? 0 : benefitPercentage,
@@ -310,17 +208,24 @@ const applyCustomerWalletTransaction = async (
   };
 };
 
-const createCustomerWalletTransaction = async ({
-  userId,
-  amount,
-  transactionType,
-  referenceType,
-  referenceId,
-  description,
-  benefitType,
-  benefitedBy = null,
-  benefitPercentage = 0,
-}, suppliedClient = null) => {
+// =====================================================
+// CREATE CUSTOMER WALLET TRANSACTION
+// =====================================================
+
+const createCustomerWalletTransaction = async (
+  {
+    userId,
+    amount,
+    transactionType,
+    referenceType,
+    referenceId,
+    description,
+    benefitType,
+    benefitedBy = null,
+    benefitPercentage = 0,
+  },
+  suppliedClient = null
+) => {
   const cleanUserId = String(userId || "").trim();
   const cleanReferenceType = String(referenceType || "").trim();
   const cleanReferenceId = String(referenceId || "").trim();
@@ -348,20 +253,22 @@ const createCustomerWalletTransaction = async ({
       cleanReferenceType,
       cleanReferenceId,
     ])}]`;
+
   const legacyReferenceMarker =
-    cleanReferenceType.includes(":") ||
-    cleanReferenceId.includes(":")
+    cleanReferenceType.includes(":") || cleanReferenceId.includes(":")
       ? null
       : ` [${cleanReferenceType}:${cleanReferenceId}]`;
+
   const transactionDescription =
     `${cleanDescription}${referenceMarker}`;
 
-    const client = suppliedClient || await pool.connect();
+  const ownsClient = !suppliedClient;
+  const client = suppliedClient || await pool.connect();
 
-try {
-  if (!suppliedClient) {
-    await client.query("BEGIN");
-  }
+  try {
+    if (ownsClient) {
+      await client.query("BEGIN");
+    }
 
     const idempotencyKey = JSON.stringify([
       cleanUserId,
@@ -372,34 +279,37 @@ try {
     ]);
 
     await client.query(
-      `SELECT pg_advisory_xact_lock(hashtext($1))`,
+      `
+      SELECT fun_mob_wallet_advisory_lock($1::text)
+      `,
       [`CUSTOMER_WALLET_TRANSACTION:${idempotencyKey}`]
     );
 
-   const walletBenefitType =
-  cleanBenefitType === "CUSTOMER_REFERRAL"
-    ? "CUSTOMER_REFERRAL"
-    : "MEMBERSHIP";
+    const walletBenefitType =
+      cleanBenefitType === "CUSTOMER_REFERRAL"
+        ? "CUSTOMER_REFERRAL"
+        : "MEMBERSHIP";
 
-const wallet = await ensureCustomerWallet(
-  client,
-  cleanUserId,
-  walletBenefitType
-);
-    const existingTransaction = await findCustomerTransaction(
+    const wallet = await ensureCustomerWallet(
       client,
-      {
-        userId: cleanUserId,
-        walletId: wallet.wallet_id,
-        transactionType,
-        benefitType: cleanBenefitType,
-        referenceMarker,
-        legacyReferenceMarker,
-      }
+      cleanUserId,
+      walletBenefitType
     );
 
+    const existingTransaction = await findCustomerTransaction(client, {
+      userId: cleanUserId,
+      walletId: wallet.wallet_id,
+      transactionType,
+      benefitType: cleanBenefitType,
+      referenceMarker,
+      legacyReferenceMarker,
+    });
+
     if (existingTransaction) {
-      await client.query("COMMIT");
+      if (ownsClient) {
+        await client.query("COMMIT");
+      }
+
       return {
         wallet,
         transaction: existingTransaction,
@@ -407,32 +317,48 @@ const wallet = await ensureCustomerWallet(
       };
     }
 
-    const result = await applyCustomerWalletTransaction(
-      client,
-      wallet,
-      {
-        userId: cleanUserId,
-        amount,
-        transactionType,
-        description: transactionDescription,
-        benefitType: cleanBenefitType,
-        benefitedBy,
-        benefitPercentage,
-      }
-    );
+    const result = await applyCustomerWalletTransaction(client, wallet, {
+      userId: cleanUserId,
+      amount,
+      transactionType,
+      description: transactionDescription,
+      benefitType: cleanBenefitType,
+      benefitedBy,
+      benefitPercentage,
+    });
 
-    await client.query("COMMIT");
-    return { ...result, duplicate: false };
+    if (ownsClient) {
+      await client.query("COMMIT");
+    }
+
+    return {
+      ...result,
+      duplicate: false,
+    };
   } catch (error) {
     void logException(error);
-    await client.query("ROLLBACK");
+
+    if (ownsClient) {
+      await client.query("ROLLBACK");
+    }
+
     throw error;
   } finally {
-    client.release();
+    if (ownsClient) {
+      client.release();
+    }
   }
 };
 
+// =====================================================
+// WALLET MODEL
+// =====================================================
+
 const Wallet = {
+  // ---------------------------------------------------
+  // GET WALLET BY USER ID
+  // ---------------------------------------------------
+
   async getByUserId(userId) {
     const walletUserId = String(userId || "").trim();
 
@@ -442,15 +368,8 @@ const Wallet = {
 
     const userResult = await pool.query(
       `
-      SELECT
-        ul.user_id,
-        UPPER(TRIM(ur.role_name)) AS role_name
-      FROM user_login ul
-      INNER JOIN lkp_user_roles ur
-        ON ur.id = ul.role
-      WHERE ul.user_id = $1
-        AND ul.is_active = 1
-      LIMIT 1
+      SELECT *
+      FROM fun_mob_wallet_get_user_role($1::varchar)
       `,
       [walletUserId]
     );
@@ -466,11 +385,13 @@ const Wallet = {
 
       try {
         await client.query("BEGIN");
+
         const wallet = await ensureCustomerWallet(
-  client,
-  userId,
-  "MEMBERSHIP"
-);
+          client,
+          walletUserId,
+          "MEMBERSHIP"
+        );
+
         await client.query("COMMIT");
 
         return {
@@ -493,34 +414,17 @@ const Wallet = {
       }
     }
 
-    if (!["VENDOR", "RESELLER"].includes(user.role_name)) {
+    if (!BUSINESS_ROLES.includes(user.role_name)) {
       return null;
     }
 
     const result = await pool.query(
       `
-      
-SELECT
-  uw.wallet_id AS id,
-  uw.user_id,
-  UPPER(TRIM(ur.role_name)) AS wallet_type,
-  uw.current_balance AS balance,
-  uw.wallet_amount,
-  uw.prev_balance,
-  uw.current_balance,
-  uw.created_at,
-  uw.updated_at
-FROM user_wallet uw
-INNER JOIN user_login ul
-  ON ul.user_id = uw.user_id
-INNER JOIN lkp_user_roles ur
-  ON ur.id = ul.role
-WHERE uw.user_id = $1
-  AND UPPER(TRIM(ur.role_name)) = $2
-  AND ul.is_active = 1
-  AND uw.is_active = 1
-LIMIT 1
-
+      SELECT *
+      FROM fun_mob_wallet_get_vendor_reseller(
+        $1::varchar,
+        $2::varchar
+      )
       `,
       [walletUserId, user.role_name]
     );
@@ -528,276 +432,275 @@ LIMIT 1
     return result.rows[0] || null;
   },
 
+  // ---------------------------------------------------
+  // GET CUSTOMER REFERRAL WALLET
+  // ---------------------------------------------------
 
+  async getCustomerReferralWallet(userId) {
+    const client = await pool.connect();
 
-async getCustomerReferralWallet(userId) {
-  const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
 
-  try {
-    await client.query("BEGIN");
+      const wallet = await ensureCustomerWallet(
+        client,
+        String(userId || "").trim(),
+        "CUSTOMER_REFERRAL"
+      );
 
-    const wallet = await ensureCustomerWallet(
-      client,
-      String(userId).trim(),
-      "CUSTOMER_REFERRAL"
+      await client.query("COMMIT");
+
+      return {
+        id: wallet.wallet_id,
+        user_id: wallet.user_id,
+        wallet_type: "CUSTOMER_REFERRAL",
+        balance: wallet.current_balance,
+        wallet_amount: wallet.wallet_amount,
+        prev_balance: wallet.prev_balance,
+        current_balance: wallet.current_balance,
+        created_at: wallet.created_at,
+        updated_at: wallet.updated_at,
+      };
+    } catch (error) {
+      void logException(error);
+      await client.query("ROLLBACK");
+      throw error;
+    } finally {
+      client.release();
+    }
+  },
+
+  // ---------------------------------------------------
+  // GET CUSTOMER REFERRAL TRANSACTIONS
+  // ---------------------------------------------------
+
+  async getCustomerReferralTransactions(userId) {
+    const cleanUserId = String(userId || "").trim();
+
+    if (!cleanUserId) {
+      throw new Error("User ID is required");
+    }
+
+    const result = await pool.query(
+      `
+      SELECT *
+      FROM fun_mob_wallet_get_referral_transactions($1::varchar)
+      `,
+      [cleanUserId]
     );
 
-    await client.query("COMMIT");
+    const transactions = result.rows.map((transaction) => {
+      const reference = parseWalletReference(transaction.description);
 
-    return {
-      id: wallet.wallet_id,
-      user_id: wallet.user_id,
-      wallet_type: "CUSTOMER_REFERRAL",
-      balance: wallet.current_balance,
-      wallet_amount: wallet.wallet_amount,
-      prev_balance: wallet.prev_balance,
-      current_balance: wallet.current_balance,
-      created_at: wallet.created_at,
-      updated_at: wallet.updated_at,
-    };
-  } catch (error) {
-    void logException(error);
-    await client.query("ROLLBACK");
-    throw error;
-  } finally {
-    client.release();
-  }
-},
+      return {
+        ...transaction,
+        reference_type: reference?.referenceType || null,
+        reference_id: reference?.referenceId || null,
+        order_id:
+          transaction.transaction_type === "DEBIT" &&
+          reference &&
+          isOrderWalletReference(reference.referenceType)
+            ? reference.referenceId
+            : null,
+        transaction_id: transaction.id,
+        amount:
+          transaction.transaction_type === "DEBIT"
+            ? parseReferralAmount(transaction.description) ??
+              Number(transaction.benefit_amount || 0)
+            : transaction.benefit_amount,
+        transaction_date: transaction.created_at,
+        wallet_type: transaction.benefit_type,
+      };
+    });
 
-async getCustomerReferralTransactions(userId) {
-  const cleanUserId = String(userId || "").trim();
-  if (!cleanUserId) {
-    throw new Error("User ID is required");
-  }
+    const referencedOrderIds = [
+      ...new Set(
+        transactions
+          .filter((transaction) => transaction.order_id)
+          .map((transaction) => transaction.order_id)
+      ),
+    ];
 
-  const result = await pool.query(
-    `
-    SELECT
-      wt.id,
-      wt.user_id,
-      wt.wallet_id,
-      wt.transaction_type,
-      wt.description,
-      wt.benefit_amount,
-      wt.benefit_percentage,
-      wt.benefited_by,
-      wt.benefit_type,
-      wt.status,
-      wt.wallet_balance_after,
-      wt.created_at,
-      wt.is_active
-    FROM wallet_transactions wt
-    WHERE wt.user_id = $1
-      AND wt.benefit_type = 'CUSTOMER_REFERRAL'
-    ORDER BY wt.created_at DESC, wt.id DESC
-    `,
-    [cleanUserId]
-  );
+    if (referencedOrderIds.length === 0) {
+      return transactions.map((transaction) => ({
+        ...transaction,
+        order_id: null,
+      }));
+    }
 
-  const transactions = result.rows.map((transaction) => {
-    const reference = parseWalletReference(transaction.description);
-    return {
-      ...transaction,
-      reference_type: reference?.referenceType || null,
-      reference_id: reference?.referenceId || null,
-      order_id:
-        transaction.transaction_type === "DEBIT" &&
-        reference &&
-        isOrderWalletReference(reference.referenceType)
-          ? reference.referenceId
-          : null,
-      transaction_id: transaction.id,
-      amount:
-        transaction.transaction_type === "DEBIT"
-          ? parseReferralAmount(transaction.description) ??
-            Number(transaction.benefit_amount || 0)
-          : transaction.benefit_amount,
-      transaction_date: transaction.created_at,
-      wallet_type: transaction.benefit_type,
-    };
-  });
+    const ordersResult = await pool.query(
+      `
+      SELECT *
+      FROM fun_mob_wallet_get_valid_referral_orders(
+        $1::varchar,
+        $2::text[]
+      )
+      `,
+      [cleanUserId, referencedOrderIds]
+    );
 
-  const referencedOrderIds = [
-    ...new Set(
-      transactions
-        .filter((transaction) => transaction.order_id)
-        .map((transaction) => transaction.order_id)
-    ),
-  ];
+    const validOrderIds = new Set(
+      ordersResult.rows.map((order) => order.order_id)
+    );
 
-  if (referencedOrderIds.length === 0) {
     return transactions.map((transaction) => ({
       ...transaction,
-      order_id: null,
+      order_id:
+        transaction.order_id && validOrderIds.has(transaction.order_id)
+          ? transaction.order_id
+          : null,
     }));
-  }
+  },
 
-  const ordersResult = await pool.query(
-    `
-    SELECT order_id
-    FROM orders
-    WHERE user_id = $1
-      AND order_id = ANY($2::text[])
-    `,
-    [cleanUserId, referencedOrderIds]
-  );
-  const validOrderIds = new Set(
-    ordersResult.rows.map((order) => order.order_id)
-  );
+  // ---------------------------------------------------
+  // GET CUSTOMER REFERRAL ORDER PAYMENT BREAKDOWN
+  // ---------------------------------------------------
 
-  return transactions.map((transaction) => ({
-    ...transaction,
-    order_id:
-      transaction.order_id && validOrderIds.has(transaction.order_id)
-        ? transaction.order_id
-        : null,
-  }));
-},
+  async getCustomerReferralOrderPaymentBreakdown(userId, orderId) {
+    const cleanUserId = String(userId || "").trim();
+    const cleanOrderId = String(orderId || "").trim();
 
-async getCustomerReferralOrderPaymentBreakdown(userId, orderId) {
-  const cleanUserId = String(userId || "").trim();
-  const cleanOrderId = String(orderId || "").trim();
-  if (!cleanUserId || !cleanOrderId) {
-    throw new Error("User ID and order ID are required");
-  }
-
-  const orderResult = await pool.query(
-    `
-    SELECT
-      id,
-      order_id,
-      actual_amount,
-      membership_discount,
-      wallet_claim,
-      delivery_charge,
-      coupon_discount,
-      payable_amount,
-      referral_bonus,
-      payment_status
-    FROM orders
-    WHERE order_id = $1
-      AND user_id = $2
-      AND is_active = 1
-    LIMIT 1
-    `,
-    [cleanOrderId, cleanUserId]
-  );
-  const order = orderResult.rows[0];
-  if (!order) {
-    return null;
-  }
-
-  const paymentsResult = await pool.query(
-    `
-    SELECT
-      id,
-      payment_gateway,
-      method,
-      payment_type,
-      payable_amount,
-      created_at
-    FROM payments
-    WHERE order_id = $1
-      AND created_by = $2
-      AND UPPER(TRIM(status)) = 'PAID'
-      AND is_active = 1
-    ORDER BY created_at, id
-    `,
-    [order.order_id, cleanUserId]
-  );
-
-  const referralTransactions =
-    await Wallet.getCustomerReferralTransactions(cleanUserId);
-  const transactionsByReference = new Map();
-  for (const transaction of referralTransactions) {
-    if (
-      transaction.transaction_type !== "DEBIT" ||
-      transaction.status !== "COMPLETED" ||
-      Number(transaction.is_active ?? 1) !== 1 ||
-      transaction.order_id !== order.order_id
-    ) {
-      continue;
+    if (!cleanUserId || !cleanOrderId) {
+      throw new Error("User ID and order ID are required");
     }
 
-    const key = `${transaction.reference_type}:${transaction.reference_id}`;
-    if (!transactionsByReference.has(key)) {
-      transactionsByReference.set(key, transaction);
+    const orderResult = await pool.query(
+      `
+      SELECT *
+      FROM fun_mob_wallet_get_referral_order(
+        $1::varchar,
+        $2::varchar
+      )
+      `,
+      [cleanOrderId, cleanUserId]
+    );
+
+    const order = orderResult.rows[0];
+
+    if (!order) {
+      return null;
     }
-  }
 
-  const referralWalletTransactions = [...transactionsByReference.values()];
-  const referralWalletAmountCents = referralWalletTransactions.reduce(
-    (total, transaction) =>
-      total + Math.round(Number(transaction.amount || 0) * 100),
-    0
-  );
-  const otherPayments = paymentsResult.rows.map((payment) => ({
-    payment_id: payment.id,
-    payment_gateway: payment.payment_gateway,
-    method: payment.method,
-    payment_type: payment.payment_type,
-    amount: Number(payment.payable_amount || 0),
-    transaction_date: payment.created_at,
-  }));
-  const otherPaymentTotalCents = otherPayments.reduce(
-    (total, payment) => total + Math.round(payment.amount * 100),
-    0
-  );
-  const orderTotalCents =
-    Math.round(Number(order.payable_amount || 0) * 100) +
-    Math.round(Number(order.referral_bonus || 0) * 100);
-  const totalAmountPaidCents =
-    referralWalletAmountCents + otherPaymentTotalCents;
+    const paymentsResult = await pool.query(
+      `
+      SELECT
+        id,
+        payment_gateway,
+        method,
+        payment_type,
+        payable_amount,
+        created_at
+      FROM fun_mob_wallet_get_paid_order_payments(
+        $1::varchar,
+        $2::varchar
+      )
+      `,
+      [order.order_id, cleanUserId]
+    );
 
-  return {
-    order_id: order.order_id,
-    payment_status: order.payment_status,
-    order_total: orderTotalCents / 100,
-    referral_wallet_amount_paid: referralWalletAmountCents / 100,
-    other_payments: otherPayments,
-    other_payment_amount: otherPaymentTotalCents / 100,
-    total_amount_paid: totalAmountPaidCents / 100,
-    remaining_balance:
-      Math.max(0, orderTotalCents - totalAmountPaidCents) / 100,
-  };
-},
+    const referralTransactions =
+      await Wallet.getCustomerReferralTransactions(cleanUserId);
 
-async getCustomerTransactions(userId, benefitType = null) {
- const query = `
-  SELECT
-    wt.id,
-    wt.user_id,
-    wt.wallet_id,
-    wt.transaction_type,
-    wt.description,
-    wt.benefit_amount,
-    wt.benefit_percentage,
-    wt.benefited_by,
-    wt.benefit_type,
-    wt.status,
-    wt.wallet_balance_after,
-    wt.created_at
-  FROM wallet_transactions wt
-  WHERE wt.user_id = $1
-    AND ($2::text IS NULL OR wt.benefit_type = $2)
-    AND (
-      wt.benefit_type NOT IN ('MEMBERSHIP_CLAIM', 'MEMBERSHIP_USAGE')
-      OR COALESCE(wt.benefit_amount, 0) > 0
-    )
-  ORDER BY wt.created_at DESC
-`;
+    const transactionsByReference = new Map();
 
-  const result = await pool.query(query, [userId, benefitType]);
+    for (const transaction of referralTransactions) {
+      if (
+        transaction.transaction_type !== "DEBIT" ||
+        transaction.status !== "COMPLETED" ||
+        Number(transaction.is_active ?? 1) !== 1 ||
+        transaction.order_id !== order.order_id
+      ) {
+        continue;
+      }
 
-  return result.rows;
-},
+      const key =
+        `${transaction.reference_type}:${transaction.reference_id}`;
 
-    async creditCustomerWallet(details) {
+      if (!transactionsByReference.has(key)) {
+        transactionsByReference.set(key, transaction);
+      }
+    }
+
+    const referralWalletTransactions = [
+      ...transactionsByReference.values(),
+    ];
+
+    const referralWalletAmountCents =
+      referralWalletTransactions.reduce(
+        (total, transaction) =>
+          total + Math.round(Number(transaction.amount || 0) * 100),
+        0
+      );
+
+    const otherPayments = paymentsResult.rows.map((payment) => ({
+      payment_id: payment.id,
+      payment_gateway: payment.payment_gateway,
+      method: payment.method,
+      payment_type: payment.payment_type,
+      amount: Number(payment.payable_amount || 0),
+      transaction_date: payment.created_at,
+    }));
+
+    const otherPaymentTotalCents = otherPayments.reduce(
+      (total, payment) =>
+        total + Math.round(payment.amount * 100),
+      0
+    );
+
+    const orderTotalCents =
+      Math.round(Number(order.payable_amount || 0) * 100) +
+      Math.round(Number(order.referral_bonus || 0) * 100);
+
+    const totalAmountPaidCents =
+      referralWalletAmountCents + otherPaymentTotalCents;
+
+    return {
+      order_id: order.order_id,
+      payment_status: order.payment_status,
+      order_total: orderTotalCents / 100,
+      referral_wallet_amount_paid:
+        referralWalletAmountCents / 100,
+      other_payments: otherPayments,
+      other_payment_amount: otherPaymentTotalCents / 100,
+      total_amount_paid: totalAmountPaidCents / 100,
+      remaining_balance:
+        Math.max(0, orderTotalCents - totalAmountPaidCents) / 100,
+    };
+  },
+
+  // ---------------------------------------------------
+  // GET CUSTOMER TRANSACTIONS
+  // ---------------------------------------------------
+
+  async getCustomerTransactions(userId, benefitType = null) {
+    const result = await pool.query(
+      `
+      SELECT *
+      FROM fun_mob_wallet_get_customer_transactions(
+        $1::varchar,
+        $2::text
+      )
+      `,
+      [userId, benefitType]
+    );
+
+    return result.rows;
+  },
+
+  // ---------------------------------------------------
+  // CREDIT CUSTOMER WALLET
+  // ---------------------------------------------------
+
+  async creditCustomerWallet(details) {
     return createCustomerWalletTransaction({
       ...details,
       transactionType: "CREDIT",
     });
   },
+
+  // ---------------------------------------------------
+  // CREDIT CUSTOMER WALLET WITH EXISTING CLIENT
+  // ---------------------------------------------------
 
   async creditCustomerWalletWithClient(client, details) {
     if (!client) {
@@ -831,7 +734,8 @@ async getCustomerTransactions(userId, benefitType = null) {
       ])}]`;
 
     const legacyReferenceMarker =
-      cleanReferenceType.includes(":") || cleanReferenceId.includes(":")
+      cleanReferenceType.includes(":") ||
+      cleanReferenceId.includes(":")
         ? null
         : ` [${cleanReferenceType}:${cleanReferenceId}]`;
 
@@ -844,7 +748,9 @@ async getCustomerTransactions(userId, benefitType = null) {
     ]);
 
     await client.query(
-      `SELECT pg_advisory_xact_lock(hashtext($1))`,
+      `
+      SELECT fun_mob_wallet_advisory_lock($1::text)
+      `,
       [`CUSTOMER_WALLET_TRANSACTION:${idempotencyKey}`]
     );
 
@@ -880,7 +786,8 @@ async getCustomerTransactions(userId, benefitType = null) {
       userId: cleanUserId,
       amount,
       transactionType: "CREDIT",
-      description: `${String(description || "").trim()}${referenceMarker}`,
+      description:
+        `${String(description || "").trim()}${referenceMarker}`,
       benefitType: cleanBenefitType,
       benefitedBy,
       benefitPercentage,
@@ -892,6 +799,10 @@ async getCustomerTransactions(userId, benefitType = null) {
     };
   },
 
+  // ---------------------------------------------------
+  // DEBIT CUSTOMER WALLET
+  // ---------------------------------------------------
+
   async debitCustomerWallet(details) {
     return createCustomerWalletTransaction({
       ...details,
@@ -899,108 +810,109 @@ async getCustomerTransactions(userId, benefitType = null) {
     });
   },
 
+  // ---------------------------------------------------
+  // DEBIT CUSTOMER REFERRAL WALLET WITH EXISTING CLIENT
+  // ---------------------------------------------------
 
-async debitCustomerReferralWalletWithClient(
-  client,
-  {
-    userId,
-    amount,
-    referenceType,
-    referenceId,
-    description,
-  }
-) {
-  const cleanUserId = String(userId || "").trim();
-  const cleanReferenceType = String(referenceType || "").trim();
-  const cleanReferenceId = String(referenceId || "").trim();
-
-  if (!cleanUserId) {
-    throw new Error("User ID is required");
-  }
-
-  if (!cleanReferenceType || !cleanReferenceId) {
-    throw new Error("Referral wallet transaction reference is required");
-  }
-
-  const cleanAmount = normalizeAmount(amount);
-
-  const referenceMarker = ` [wallet-reference:${JSON.stringify([
-    cleanReferenceType,
-    cleanReferenceId,
-  ])}]`;
-
-const amountMarker =
-  ` [referral-amount:${cleanAmount.toFixed(2)}]`;
-
-const transactionDescription =
-  `${String(description || "Referral wallet redemption").trim()}` +
-  `${amountMarker}${referenceMarker}`;
-
-
-  const wallet = await ensureCustomerWallet(
-    client,
-    cleanUserId,
-    "CUSTOMER_REFERRAL"
-  );
-
-  const existingTransaction = await findCustomerTransaction(
+  async debitCustomerReferralWalletWithClient(
     client,
     {
+      userId,
+      amount,
+      referenceType,
+      referenceId,
+      description,
+    }
+  ) {
+    const cleanUserId = String(userId || "").trim();
+    const cleanReferenceType = String(referenceType || "").trim();
+    const cleanReferenceId = String(referenceId || "").trim();
+
+    if (!cleanUserId) {
+      throw new Error("User ID is required");
+    }
+
+    if (!cleanReferenceType || !cleanReferenceId) {
+      throw new Error("Referral wallet transaction reference is required");
+    }
+
+    const cleanAmount = normalizeAmount(amount);
+
+    const referenceMarker =
+      ` [wallet-reference:${JSON.stringify([
+        cleanReferenceType,
+        cleanReferenceId,
+      ])}]`;
+
+    const amountMarker =
+      ` [referral-amount:${cleanAmount.toFixed(2)}]`;
+
+    const transactionDescription =
+      `${String(description || "Referral wallet redemption").trim()}` +
+      `${amountMarker}${referenceMarker}`;
+
+    const wallet = await ensureCustomerWallet(
+      client,
+      cleanUserId,
+      "CUSTOMER_REFERRAL"
+    );
+
+    const existingTransaction = await findCustomerTransaction(client, {
       userId: cleanUserId,
       walletId: wallet.wallet_id,
       transactionType: "DEBIT",
       benefitType: "CUSTOMER_REFERRAL",
       referenceMarker,
       legacyReferenceMarker: null,
+    });
+
+    if (existingTransaction) {
+      const existingAmountMatch =
+        existingTransaction.description?.match(
+          /\[referral-amount:([0-9]+(?:\.[0-9]{1,2})?)\]/
+        );
+
+      const existingAmount = existingAmountMatch
+        ? Number(existingAmountMatch[1])
+        : null;
+
+      if (
+        existingAmount === null ||
+        existingAmount !== cleanAmount
+      ) {
+        throw new Error(
+          "Referral wallet redemption amount mismatch"
+        );
+      }
+
+      return {
+        wallet,
+        transaction: existingTransaction,
+        duplicate: true,
+      };
     }
-  );
 
-
-if (existingTransaction) {
-  const existingAmountMatch =
-    existingTransaction.description?.match(
-      /\[referral-amount:([0-9]+(?:\.[0-9]{1,2})?)\]/
+    const result = await applyCustomerWalletTransaction(
+      client,
+      wallet,
+      {
+        userId: cleanUserId,
+        amount: cleanAmount,
+        transactionType: "DEBIT",
+        description: transactionDescription,
+        benefitType: "CUSTOMER_REFERRAL",
+      }
     );
 
-  const existingAmount = existingAmountMatch
-    ? Number(existingAmountMatch[1])
-    : null;
+    return {
+      ...result,
+      duplicate: false,
+    };
+  },
 
-  if (
-    existingAmount === null ||
-    existingAmount !== cleanAmount
-  ) {
-    throw new Error(
-      "Referral wallet redemption amount mismatch"
-    );
-  }
-
-  return {
-    wallet,
-    transaction: existingTransaction,
-    duplicate: true,
-  };
-}
-
-
-  const result = await applyCustomerWalletTransaction(
-    client,
-    wallet,
-    {
-      userId: cleanUserId,
-      amount: cleanAmount,
-      transactionType: "DEBIT",
-      description: transactionDescription,
-      benefitType: "CUSTOMER_REFERRAL",
-    }
-  );
-
-  return {
-    ...result,
-    duplicate: false,
-  };
-},
-
+  // ---------------------------------------------------
+  // PAY ORDER WITH CUSTOMER WALLET
+  // ---------------------------------------------------
 
   async payOrderWithCustomerWallet(userId, orderIdentifier) {
     const cleanUserId = String(userId || "").trim();
@@ -1014,35 +926,22 @@ if (existingTransaction) {
 
     try {
       await client.query("BEGIN");
-const orderResult = await client.query(
-  `
-  SELECT
-    o.id,
-    o.order_id,
-    o.user_id,
-    o.item_id,
-    o.actual_amount,
-    o.payable_amount,
-    o.payment_status,
-    o.membership_id,
-    o.membership_discount,
-    o.wallet_claim,
-    o.delivery_charge,
-    o.quantity
-  FROM orders o
-  INNER JOIN user_login ul
-    ON ul.user_id = o.user_id
-  INNER JOIN lkp_user_roles ur
-    ON ur.id = ul.role
-  WHERE (o.order_id = $1 OR o.id::text = $1)
-    AND o.user_id = $2
-    AND o.is_active = 1
-    AND ul.is_active = 1
-    AND UPPER(TRIM(ur.role_name)) = ANY($3::text[])
-  FOR UPDATE OF o
-  `,
-  [cleanOrderIdentifier, cleanUserId, CUSTOMER_ROLES]
-);
+
+      const orderResult = await client.query(
+        `
+        SELECT *
+        FROM fun_mob_wallet_lock_customer_order(
+          $1::varchar,
+          $2::varchar,
+          $3::text[]
+        )
+        `,
+        [
+          cleanOrderIdentifier,
+          cleanUserId,
+          CUSTOMER_ROLES,
+        ]
+      );
 
       const order = orderResult.rows[0];
 
@@ -1051,22 +950,31 @@ const orderResult = await client.query(
       }
 
       const amount = normalizeAmount(order.payable_amount);
+
       const orderDescription =
         `Wallet payment for order ${order.order_id} ` +
         `[wallet-amount:${amount.toFixed(2)}]`;
+
       const orderReferenceMarker =
         ` [wallet-reference:${JSON.stringify([
           "ORDER",
           order.order_id,
         ])}]`;
+
       const legacyOrderReferenceMarker =
         String(order.order_id).includes(":")
           ? null
           : ` [ORDER:${order.order_id}]`;
+
       const transactionDescription =
         `${orderDescription}${orderReferenceMarker}`;
 
-      const wallet = await ensureCustomerWallet(client, cleanUserId);
+      const wallet = await ensureCustomerWallet(
+        client,
+        cleanUserId,
+        "MEMBERSHIP"
+      );
+
       const existingTransaction = await findCustomerTransaction(
         client,
         {
@@ -1087,15 +995,9 @@ const orderResult = await client.query(
         const paymentResult = await client.query(
           `
           SELECT *
-          FROM payments
-          WHERE order_id = $1
-            AND payment_gateway = 'WALLET'
-            AND UPPER(method) = 'WALLET'
-            AND UPPER(payment_type) = 'ORDER'
-            AND UPPER(status) = 'PAID'
-            AND is_active = 1
-          ORDER BY id DESC
-          LIMIT 1
+          FROM fun_mob_wallet_get_existing_order_payment(
+            $1::varchar
+          )
           `,
           [order.order_id]
         );
@@ -1122,6 +1024,7 @@ const orderResult = await client.query(
         }
 
         await client.query("COMMIT");
+
         return {
           order,
           wallet,
@@ -1138,8 +1041,10 @@ const orderResult = await client.query(
 
       if (
         membershipId === null &&
-        (Number(order.membership_discount || 0) > 0 ||
-          Number(order.wallet_claim || 0) > 0)
+        (
+          Number(order.membership_discount || 0) > 0 ||
+          Number(order.wallet_claim || 0) > 0
+        )
       ) {
         throw new Error(
           "Membership-benefit order is missing its persisted membership association"
@@ -1152,14 +1057,10 @@ const orderResult = await client.query(
 
       const paidPaymentResult = await client.query(
         `
-        SELECT id
-        FROM payments
-        WHERE order_id = $1
-          AND UPPER(status) = 'PAID'
-          AND is_active = 1
-        ORDER BY id DESC
-        LIMIT 1
-        FOR UPDATE
+        SELECT *
+        FROM fun_mob_wallet_lock_paid_order_payment(
+          $1::varchar
+        )
         `,
         [order.order_id]
       );
@@ -1182,21 +1083,14 @@ const orderResult = await client.query(
 
       const paymentResult = await client.query(
         `
-        INSERT INTO payments
-        (
-          order_id,
-          payment_gateway,
-          method,
-          actual_amount,
-          payable_amount,
-          status,
-          payment_type,
-          membership_id,
-          created_by,
-          updated_by
+        SELECT *
+        FROM fun_mob_wallet_insert_order_payment(
+          $1::varchar,
+          $2::numeric,
+          $3::numeric,
+          $4::integer,
+          $5::varchar
         )
-        VALUES ($1, 'WALLET', 'WALLET', $2, $3, 'PAID', 'ORDER', $4, $5, $5)
-        RETURNING *
         `,
         [
           order.order_id,
@@ -1209,17 +1103,18 @@ const orderResult = await client.query(
 
       const updatedOrderResult = await client.query(
         `
-        UPDATE orders
-        SET
-          payment_status = 'PAID',
-          updated_at = NOW(),
-          updated_by = $1
-        WHERE id = $2
-          AND payment_status IS DISTINCT FROM 'PAID'
-          AND membership_id IS NOT DISTINCT FROM $3::integer
-        RETURNING *
+        SELECT *
+        FROM fun_mob_wallet_mark_order_paid(
+          $1::varchar,
+          $2::integer,
+          $3::integer
+        )
         `,
-        [cleanUserId, order.id, membershipId]
+        [
+          cleanUserId,
+          order.id,
+          membershipId,
+        ]
       );
 
       if (!updatedOrderResult.rows[0]) {
@@ -1261,195 +1156,157 @@ const orderResult = await client.query(
     }
   },
 
+  // ---------------------------------------------------
+  // CREATE REDEEM REQUEST
+  // ---------------------------------------------------
 
-async createRedeemRequest(userId, requestedAmount) {
-  const client = await pool.connect();
+  async createRedeemRequest(userId, requestedAmount) {
+    const client = await pool.connect();
 
-  try {
-    await client.query("BEGIN");
+    try {
+      await client.query("BEGIN");
 
-    const walletUserId = String(userId || "").trim();
+      const walletUserId = String(userId || "").trim();
 
-    if (!walletUserId) {
-      throw new Error("User ID is required");
-    }
+      if (!walletUserId) {
+        throw new Error("User ID is required");
+      }
 
-    const redeemAmount = Number(requestedAmount);
+      const redeemAmount = Number(requestedAmount);
 
-    if (!Number.isFinite(redeemAmount)) {
-      throw new Error("Redeem amount must be a valid number");
-    }
+      if (!Number.isFinite(redeemAmount)) {
+        throw new Error("Redeem amount must be a valid number");
+      }
 
-    if (redeemAmount < 1000) {
-      throw new Error("Minimum redeem amount is ₹1,000");
-    }
+      if (redeemAmount < 1000) {
+        throw new Error("Minimum redeem amount is ₹1,000");
+      }
 
-    const normalizedRedeemAmount =
-      Math.round(redeemAmount * 100) / 100;
+      const normalizedRedeemAmount =
+        Math.round(redeemAmount * 100) / 100;
 
-    const walletResult = await client.query(
-      `
-      SELECT
-        uw.wallet_id AS id,
-        uw.user_id,
-        UPPER(TRIM(ur.role_name)) AS wallet_type,
-        uw.current_balance AS balance,
-        uw.wallet_amount,
-        uw.prev_balance,
-        uw.current_balance
-      FROM user_wallet uw
-      INNER JOIN user_login ul
-        ON ul.user_id = uw.user_id
-      INNER JOIN lkp_user_roles ur
-        ON ur.id = ul.role
-      WHERE uw.user_id = $1
-        AND ul.is_active = 1
-        AND uw.is_active = 1
-        AND UPPER(TRIM(ur.role_name)) IN ('VENDOR', 'RESELLER')
-      FOR UPDATE OF uw
-      `,
-      [walletUserId]
-    );
-
-    const wallet = walletResult.rows[0];
-
-    if (!wallet) {
-      throw new Error("Wallet not found");
-    }
-
-    if (!["VENDOR", "RESELLER"].includes(wallet.wallet_type)) {
-      throw new Error(
-        "Redeem is available only for Vendor or Reseller wallets"
+      const walletResult = await client.query(
+        `
+        SELECT *
+        FROM fun_mob_wallet_lock_redeem_wallet(
+          $1::varchar
+        )
+        `,
+        [walletUserId]
       );
-    }
 
-    const walletAmount = Math.round(Number(wallet.balance) * 100) / 100;
+      const wallet = walletResult.rows[0];
 
-    if (!Number.isFinite(walletAmount) || walletAmount < 1000) {
-      throw new Error(
-        "Minimum wallet balance of ₹1,000 is required for redemption"
+      if (!wallet) {
+        throw new Error("Wallet not found");
+      }
+
+      if (!BUSINESS_ROLES.includes(wallet.wallet_type)) {
+        throw new Error(
+          "Redeem is available only for Vendor or Reseller wallets"
+        );
+      }
+
+      const walletAmount =
+        Math.round(Number(wallet.balance) * 100) / 100;
+
+      if (!Number.isFinite(walletAmount) || walletAmount < 1000) {
+        throw new Error(
+          "Minimum wallet balance of ₹1,000 is required for redemption"
+        );
+      }
+
+      if (normalizedRedeemAmount > walletAmount) {
+        throw new Error(
+          `Redeem amount cannot exceed your wallet balance of ₹${walletAmount.toFixed(2)}`
+        );
+      }
+
+      const redeemResult = await client.query(
+        `
+        SELECT *
+        FROM fun_mob_wallet_insert_redeem(
+          $1::varchar,
+          $2::varchar,
+          $3::numeric
+        )
+        `,
+        [
+          wallet.user_id,
+          wallet.wallet_type,
+          normalizedRedeemAmount,
+        ]
       );
-    }
 
-    if (normalizedRedeemAmount > walletAmount) {
-      throw new Error(
-        `Redeem amount cannot exceed your wallet balance of ₹${walletAmount.toFixed(2)}`
+      const redeem = redeemResult.rows[0];
+
+      const newBalance =
+        Math.round(
+          (walletAmount - normalizedRedeemAmount) * 100
+        ) / 100;
+
+      const balanceResult = await client.query(
+        `
+        SELECT *
+        FROM fun_mob_wallet_update_redeem_balance(
+          $1::numeric,
+          $2::varchar,
+          $3::bigint
+        )
+        `,
+        [
+          newBalance,
+          wallet.user_id,
+          wallet.id,
+        ]
       );
+
+      if (!balanceResult.rows[0]) {
+        throw new Error("Wallet balance update failed");
+      }
+
+      await client.query(
+        `
+        SELECT fun_mob_wallet_insert_redeem_transaction(
+          $1::text,
+          $2::varchar,
+          $3::bigint,
+          $4::numeric,
+          $5::numeric
+        )
+        `,
+        [
+          `Wallet redemption request [redeem_id=${redeem.id}]`,
+          wallet.user_id,
+          wallet.id,
+          normalizedRedeemAmount,
+          newBalance,
+        ]
+      );
+
+      await client.query("COMMIT");
+
+      return {
+        redeem,
+        walletBalance: newBalance,
+      };
+    } catch (error) {
+      void logException(error);
+      await client.query("ROLLBACK");
+      throw error;
+    } finally {
+      client.release();
     }
+  },
 
-    const redeemResult = await client.query(
-      `
-      INSERT INTO redeem
-      (
-        user_id,
-        user_type,
-        wallet_amount,
-        redeem_status,
-        redeem_created_date,
-        created_by
-      )
-      VALUES ($1, $2, $3, 'IN_PROGRESS', NOW(), $1)
-      RETURNING
-        id,
-        user_id,
-        user_type,
-        wallet_amount,
-        redeem_status,
-        redeem_created_date,
-        created_by
-      `,
-      [
-        wallet.user_id,
-        wallet.wallet_type,
-        normalizedRedeemAmount,
-      ]
-    );
-
-    const redeem = redeemResult.rows[0];
-
-    const newBalance =
-      Math.round((walletAmount - normalizedRedeemAmount) * 100) / 100;
-
-    const balanceResult = await client.query(
-      `
-      UPDATE user_wallet
-      SET
-        prev_balance = current_balance,
-        current_balance = $1,
-        wallet_amount = $1,
-        updated_at = NOW(),
-        updated_by = $2
-      WHERE wallet_id = $3
-        AND user_id = $2
-        AND is_active = 1
-      RETURNING wallet_id, user_id, current_balance
-      `,
-      [newBalance, wallet.user_id, wallet.id]
-    );
-
-    if (!balanceResult.rows[0]) {
-      throw new Error("Wallet balance update failed");
-    }
-
-    await client.query(
-      `
-      INSERT INTO wallet_transactions
-      (
-        transaction_type,
-        description,
-        created_by,
-        user_id,
-        wallet_id,
-        benefit_percentage,
-        benefit_amount,
-        benefited_by,
-        benefit_type,
-        status,
-        wallet_balance_after,
-        is_active
-      )
-      VALUES (
-        'DEBIT',
-        $1,
-        $2,
-        $2,
-        $3,
-        0,
-        $4,
-        NULL,
-        'WALLET_REDEMPTION',
-        'COMPLETED',
-        $5,
-        1
-      )
-      `,
-      [
-        `Wallet redemption request [redeem_id=${redeem.id}]`,
-        wallet.user_id,
-        wallet.id,
-        normalizedRedeemAmount,
-        newBalance,
-      ]
-    );
-
-    await client.query("COMMIT");
-
-    return {
-      redeem,
-      walletBalance: newBalance,
-    };
-  } catch (error) {
-    void logException(error);
-    await client.query("ROLLBACK");
-    throw error;
-  } finally {
-    client.release();
-  }
-},
-
+  // ---------------------------------------------------
+  // UPDATE REDEEM STATUS
+  // ---------------------------------------------------
 
   async updateRedeemStatus(redeemId, redeemStatus) {
-    const cleanStatus = String(redeemStatus || "").trim().toUpperCase();
+    const cleanStatus = String(redeemStatus || "")
+      .trim()
+      .toUpperCase();
 
     if (!["IN_PROGRESS", "COMPLETED", "REJECTED"].includes(cleanStatus)) {
       throw new Error("Invalid redeem status");
@@ -1457,23 +1314,13 @@ async createRedeemRequest(userId, requestedAmount) {
 
     const result = await pool.query(
       `
-      UPDATE redeem
-      SET
-        redeem_status = $1,
-        updated_at = NOW()
-      WHERE id = $2
-        AND is_active = 1
-      RETURNING
-        id,
-        user_id,
-        user_type,
-        wallet_amount,
-        redeem_status,
-        redeem_created_date,
-        created_by,
-        updated_at
+      SELECT *
+      FROM fun_mob_wallet_update_redeem_status(
+        $1::bigint,
+        $2::varchar
+      )
       `,
-      [cleanStatus, redeemId]
+      [redeemId, cleanStatus]
     );
 
     if (!result.rows[0]) {
@@ -1483,64 +1330,43 @@ async createRedeemRequest(userId, requestedAmount) {
     return result.rows[0];
   },
 
+  // ---------------------------------------------------
+  // GET LATEST REDEEM
+  // ---------------------------------------------------
+
   async getLatestRedeem(userId) {
     const walletUserId = String(userId || "").trim();
 
     const result = await pool.query(
       `
-      SELECT
-        r.id,
-        r.user_id,
-        r.user_type,
-        r.wallet_amount,
-        r.redeem_status,
-        r.redeem_created_date,
-        r.created_by
-      FROM redeem r
-      INNER JOIN user_login ul
-        ON ul.user_id = r.user_id
-       AND ul.is_active = 1
-      INNER JOIN lkp_user_roles ur
-        ON ur.id = ul.role
-      WHERE r.user_id = $1
-        AND r.is_active = 1
-        AND UPPER(TRIM(ur.role_name)) = ANY($2::text[])
-        AND UPPER(TRIM(r.user_type)) = UPPER(TRIM(ur.role_name))
-      ORDER BY r.redeem_created_date DESC
-      LIMIT 1
+      SELECT *
+      FROM fun_mob_wallet_get_latest_redeem(
+        $1::varchar,
+        $2::text[]
+      )
       `,
-      [walletUserId, ["VENDOR", "RESELLER"]]
+      [walletUserId, BUSINESS_ROLES]
     );
 
     return result.rows[0] || null;
   },
+
+  // ---------------------------------------------------
+  // GET REDEEM TRANSACTIONS
+  // ---------------------------------------------------
 
   async getRedeemTransactions(userId) {
     const walletUserId = String(userId || "").trim();
 
     const result = await pool.query(
       `
-      SELECT
-        r.id,
-        r.user_id,
-        r.user_type,
-        r.wallet_amount,
-        r.redeem_status,
-        r.redeem_created_date,
-        r.created_by
-      FROM redeem r
-      INNER JOIN user_login ul
-        ON ul.user_id = r.user_id
-       AND ul.is_active = 1
-      INNER JOIN lkp_user_roles ur
-        ON ur.id = ul.role
-      WHERE r.user_id = $1
-        AND r.is_active = 1
-        AND UPPER(TRIM(ur.role_name)) = ANY($2::text[])
-        AND UPPER(TRIM(r.user_type)) = UPPER(TRIM(ur.role_name))
-      ORDER BY r.redeem_created_date DESC
+      SELECT *
+      FROM fun_mob_wallet_get_redeem_transactions(
+        $1::varchar,
+        $2::text[]
+      )
       `,
-      [walletUserId, ["VENDOR", "RESELLER"]]
+      [walletUserId, BUSINESS_ROLES]
     );
 
     return result.rows;

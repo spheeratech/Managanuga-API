@@ -1,137 +1,76 @@
 const pool = require("../../db");
 
+// =====================================================
+// GET USER DOCUMENT
+// =====================================================
 const getUserDocument = async (userId) => {
-  const query = `
-    SELECT
-      id,
-      user_id,
-      profile_image,
-      created_at,
-      created_by,
-      updated_at,
-      updated_by,
-      is_active
-    FROM user_documents
-    WHERE user_id = $1
-      AND is_active = 1
-    LIMIT 1;
-  `;
-
-  const result = await pool.query(query, [userId]);
+  const result = await pool.query(
+    `
+    SELECT *
+    FROM fun_mob_get_user_document($1::varchar)
+    `,
+    [userId],
+  );
 
   return result.rows[0];
 };
 
+// =====================================================
+// CREATE OR UPDATE PROFILE IMAGE
+// =====================================================
 const createOrUpdateProfileImage = async (
   userId,
   imageBuffer,
   createdBy,
-  updatedBy
+  updatedBy,
 ) => {
-  const existing = await getUserDocument(userId);
-
-  if (existing) {
-    const query = `
-      UPDATE user_documents
-      SET
-        profile_image = $1,
-        updated_at = CURRENT_TIMESTAMP,
-        updated_by = $2
-      WHERE user_id = $3
-      RETURNING
-        id,
-        user_id,
-        created_at,
-        created_by,
-        updated_at,
-        updated_by,
-        is_active;
-    `;
-
-    const result = await pool.query(query, [
-      imageBuffer,
-      updatedBy,
+  const result = await pool.query(
+    `
+    SELECT *
+    FROM fun_mob_create_or_update_profile_image(
+      $1::varchar,
+      $2::bytea,
+      $3::varchar,
+      $4::varchar
+    )
+    `,
+    [
       userId,
-    ]);
-
-    return result.rows[0];
-  }
-
-  const query = `
-    INSERT INTO user_documents (
-      user_id,
-      profile_image,
-      created_at,
-      created_by,
-      updated_at,
-      updated_by,
-      is_active
-    )
-    VALUES (
-      $1,
-      $2,
-      CURRENT_TIMESTAMP,
-      $3,
-      CURRENT_TIMESTAMP,
-      $4,
-      1
-    )
-    RETURNING
-      id,
-      user_id,
-      created_at,
-      created_by,
-      updated_at,
-      updated_by,
-      is_active;
-  `;
-
-  const result = await pool.query(query, [
-    userId,
-    imageBuffer,
-    createdBy,
-    updatedBy,
-  ]);
+      imageBuffer,
+      createdBy,
+      updatedBy,
+    ],
+  );
 
   return result.rows[0];
 };
 
+// =====================================================
+// GET PROFILE IMAGE
+// =====================================================
 const getProfileImage = async (userId) => {
-  const query = `
-    SELECT profile_image
-    FROM user_documents
-    WHERE user_id = $1
-      AND is_active = 1
-      AND profile_image IS NOT NULL
-    LIMIT 1;
-  `;
-
-  const result = await pool.query(query, [userId]);
+  const result = await pool.query(
+    `
+    SELECT *
+    FROM fun_mob_get_profile_image($1::varchar)
+    `,
+    [userId],
+  );
 
   return result.rows[0];
 };
-const deleteProfileImage = async (userId) => {
-  const query = `
-    UPDATE user_documents
-    SET
-      profile_image = NULL,
-      updated_at = CURRENT_TIMESTAMP,
-      updated_by = $2
-    WHERE user_id = $1
-      AND is_active = 1
-      AND profile_image IS NOT NULL
-    RETURNING
-      id,
-      user_id,
-      updated_at,
-      updated_by,
-      is_active;
-  `;
 
-  const result = await pool.query(query, [
-    userId,
-    userId,
-  ]);
+// =====================================================
+// DELETE PROFILE IMAGE
+// =====================================================
+const deleteProfileImage = async (userId) => {
+  const result = await pool.query(
+    `
+    SELECT *
+    FROM fun_mob_delete_profile_image($1::varchar)
+    `,
+    [userId],
+  );
 
   return result.rows[0];
 };
@@ -140,5 +79,5 @@ module.exports = {
   getUserDocument,
   createOrUpdateProfileImage,
   getProfileImage,
-   deleteProfileImage,
+  deleteProfileImage,
 };
