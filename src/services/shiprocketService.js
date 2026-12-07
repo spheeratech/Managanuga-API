@@ -513,14 +513,6 @@ const findShiprocketOrder = async (orderId) => {
 // CREATE SHIPMENT
 // =====================================================
 
-// const createShipment = async ({
-//   order,
-//   address,
-//   warehouse,
-//   items,
-//   packageDetails,
-// }) => {
-//   const headers = await getHeaders();
 const createShipment = async ({
   order,
   address,

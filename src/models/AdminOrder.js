@@ -33,22 +33,14 @@ const getAdminOrderById = async (id) => {
 
 const updateAdminOrder = async (
   id,
-  {
-    status,
-    payment_status,
-    warehouse_id,
-    tracking_number,
-    courier_name,
-    changed_by,
-  },
+  { status, payment_status, tracking_number, courier_name, changed_by },
 ) => {
   const result = await pool.query(
-    `SELECT * FROM public.fun_util_update_admin_order($1, $2, $3, $4, $5, $6, $7)`,
+    `SELECT * FROM public.fun_util_update_admin_order($1, $2, $3, $4, $5, $6)`,
     [
       Number(id),
       status == null ? null : String(status),
       payment_status ?? null,
-      warehouse_id == null ? null : Number(warehouse_id),
       tracking_number ?? null,
       courier_name ?? null,
       changed_by == null ? null : String(changed_by),

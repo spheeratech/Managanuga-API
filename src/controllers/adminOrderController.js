@@ -29,7 +29,6 @@ const logShiprocketAcceptance = async ({
     error_message: message,
   });
 };
-// const Warehouse = require("../models/Warehouse");
 const { sendSMS } = require("../services/smsService");
 const Notification = require("../models/Notification");
 
@@ -105,18 +104,12 @@ const updateAdminOrder = async (req, res) => {
   try {
     const { id } = req.params;
 
-    const {
-      status,
-      payment_status,
-      warehouse_id,
-      tracking_number,
-      courier_name,
-    } = req.body || {};
+    const { status, payment_status, tracking_number, courier_name } =
+      req.body || {};
 
     const order = await AdminOrder.updateAdminOrder(id, {
       status,
       payment_status,
-      warehouse_id,
       tracking_number,
       courier_name,
       changed_by: req.authenticatedUser?.id ?? null,

@@ -70,7 +70,6 @@ class FakeClient {
         this.order.courier_name = values[2];
       } else if (normalizedSql.includes("PAYMENT_STATUS = COALESCE($1")) {
         this.order.payment_status = values[0] ?? this.order.payment_status;
-        this.order.warehouse_id = values[1] ?? this.order.warehouse_id;
         this.order.tracking_number = values[2] ?? this.order.tracking_number;
         this.order.courier_name = values[3] ?? this.order.courier_name;
       } else if (normalizedSql.includes("ADMIN_VERIFIED = TRUE")) {
