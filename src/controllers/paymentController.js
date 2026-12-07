@@ -1396,8 +1396,8 @@ const verifyPayment = async (req, res) => {
               paymentId: localPayment.id,
               couponId: verifiedCoupon.coupon_id,
               status: "APPLIED",
-              createdBy: String(userId),
-              updatedBy: String(userId),
+              createdBy: couponNumericUserId,
+              updatedBy: couponNumericUserId,
             },
             verificationLockClient,
           );
@@ -2550,8 +2550,8 @@ const verifyPayment = async (req, res) => {
               paymentId: payment.id,
               couponId: verifiedCoupon.coupon_id,
               status: "APPLIED",
-              createdBy: String(userId),
-              updatedBy: String(userId),
+              createdBy: couponNumericUserId,
+              updatedBy: couponNumericUserId,
             },
             verificationLockClient,
           );
