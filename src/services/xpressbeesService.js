@@ -23,7 +23,7 @@ const login = async () => {
           headers: {
             "Content-Type": "application/json",
           },
-        }
+        },
       )
       .then((response) => {
         if (!response.data.status) {
@@ -46,7 +46,7 @@ const login = async () => {
 
   return loginPromise;
 };
-const createShipment = async ({ order, address, warehouse }) => {
+const createShipment = async ({ order, address, pickupLocation }) => {
   const jwt = await login();
 
   const payload = {
@@ -66,14 +66,14 @@ const createShipment = async ({ order, address, warehouse }) => {
     },
 
     pickup: {
-      warehouse_name: warehouse.name,
-      name: warehouse.contact_name,
-      address: warehouse.address,
+      warehouse_name: pickupLocation.name,
+      name: pickupLocation.contact_name,
+      address: pickupLocation.address,
       address_2: "",
-      city: warehouse.city,
-      state: warehouse.state,
-      pincode: warehouse.pincode,
-      phone: warehouse.phone,
+      city: pickupLocation.city,
+      state: pickupLocation.state,
+      pincode: pickupLocation.pincode,
+      phone: pickupLocation.phone,
     },
 
     order_items: [
@@ -89,16 +89,12 @@ const createShipment = async ({ order, address, warehouse }) => {
   console.log("========== XPRESSBEES REQUEST ==========");
   console.log(JSON.stringify(payload, null, 2));
 
-  const response = await axios.post(
-    `${BASE_URL}/shipments2`,
-    payload,
-    {
-      headers: {
-        Authorization: `Bearer ${jwt}`,
-        "Content-Type": "application/json",
-      },
-    }
-  );
+  const response = await axios.post(`${BASE_URL}/shipments2`, payload, {
+    headers: {
+      Authorization: `Bearer ${jwt}`,
+      "Content-Type": "application/json",
+    },
+  });
 
   console.log("========== XPRESSBEES RESPONSE ==========");
   console.log(JSON.stringify(response.data, null, 2));
@@ -108,15 +104,12 @@ const createShipment = async ({ order, address, warehouse }) => {
 const trackShipment = async (awb) => {
   const token = await login();
 
-  const response = await axios.get(
-    `${BASE_URL}/shipments2/track/${awb}`,
-    {
-      headers: {
-        Authorization: `Bearer ${token}`,
-        "Content-Type": "application/json",
-      },
-    }
-  );
+  const response = await axios.get(`${BASE_URL}/shipments2/track/${awb}`, {
+    headers: {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json",
+    },
+  });
 
   return response.data;
 };

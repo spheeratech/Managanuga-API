@@ -29,7 +29,6 @@ const logShiprocketAcceptance = async ({
     error_message: message,
   });
 };
-// const Warehouse = require("../models/Warehouse");
 const { sendSMS } = require("../services/smsService");
 const Notification = require("../models/Notification");
 
@@ -105,18 +104,12 @@ const updateAdminOrder = async (req, res) => {
   try {
     const { id } = req.params;
 
-    const {
-      status,
-      payment_status,
-      warehouse_id,
-      tracking_number,
-      courier_name,
-    } = req.body || {};
+    const { status, payment_status, tracking_number, courier_name } =
+      req.body || {};
 
     const order = await AdminOrder.updateAdminOrder(id, {
       status,
       payment_status,
-      warehouse_id,
       tracking_number,
       courier_name,
       changed_by: req.authenticatedUser?.id ?? null,
@@ -274,6 +267,23 @@ const verifyAdminOrder = async (req, res) => {
     }
 
     // Vendors can only use SELF delivery.
+    // if (actorRole === 3 && delivery_method !== "SELF") {
+    //   return res.status(403).json({
+    //     success: false,
+    //     message: "Vendors can only accept orders using SELF delivery.",
+    //   });
+    // }
+
+    // // Super Admin and Admin can only use MANAGANUGA delivery.
+    // if ([1, 2].includes(actorRole) && delivery_method !== "MANAGANUGA") {
+    //   return res.status(403).json({
+    //     success: false,
+    //     message:
+    //       "Super Admin and Admin can only accept orders using MANAGANUGA delivery.",
+    //   });
+    // }
+    // Vendors can only use SELF delivery.
+    // EXISTING VENDOR LOGIC - UNCHANGED
     if (actorRole === 3 && delivery_method !== "SELF") {
       return res.status(403).json({
         success: false,
@@ -281,14 +291,8 @@ const verifyAdminOrder = async (req, res) => {
       });
     }
 
-    // Super Admin and Admin can only use MANAGANUGA delivery.
-    if ([1, 2].includes(actorRole) && delivery_method !== "MANAGANUGA") {
-      return res.status(403).json({
-        success: false,
-        message:
-          "Super Admin and Admin can only accept orders using MANAGANUGA delivery.",
-      });
-    }
+    // Super Admin and Admin can use MANAGANUGA or SELF.
+    // Both methods are already validated above.
 
     // Never accept a MANAGANUGA order without Shiprocket.
     if (delivery_method === "MANAGANUGA" && !isShiprocketEnabled) {
@@ -485,9 +489,17 @@ const verifyAdminOrder = async (req, res) => {
       }
     }
     // Accept only pending orders.
-    const existingStatus = String(existingOrder.current_status ?? "")
-      .trim()
-      .toUpperCase();
+    // const existingStatus = String(existingOrder.current_status ?? "")
+    //   .trim()
+    //   .toUpperCase();
+    // Accept only pending orders.
+    const existingStatus =
+      String(existingOrder.current_status ?? "")
+        .trim()
+        .toUpperCase() ||
+      String(existingOrder.status ?? "")
+        .trim()
+        .toUpperCase();
 
     console.log("ORDER ACCEPTANCE VALIDATION:", {
       id: existingOrder.id,
