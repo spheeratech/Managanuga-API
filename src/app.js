@@ -34,6 +34,10 @@ const combinedAPIRoutes = require("./routes/combinedAPIRoutes");
 const appUpdateRoutes = require("./routes/appUpdateRoutes");
 const packageRoutes = require("./routes/packageRoutes");
 const installationRoutes = require("./routes/installationRoutes");
+const notificationCampaignRoutes = require(
+  "./routes/notificationCampaignRoutes",
+);
+
 const app = express();
 
 app.use(requestLogger);
@@ -111,6 +115,11 @@ app.get("/test", (req, res) => {
     message: "Main app working",
   });
 });
+
+app.use(
+  "/api/admin/notification-campaigns",
+  notificationCampaignRoutes,
+);
 
 app.use(errorHandler);
 
