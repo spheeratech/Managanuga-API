@@ -1,4 +1,3 @@
-
 const pool = require("../../db");
 const { executeCampaign } = require("../services/notificationCampaignService");
 
@@ -13,7 +12,8 @@ const createCampaign = async (req, res) => {
       title,
       message,
       type = "GENERAL",
-      audienceType = "ALL_ACTIVE",
+      // audienceType = "ALL_ACTIVE",
+      audienceType,
       audienceRoles = [],
       audienceUserIds = [],
       sendInApp = true,
@@ -26,7 +26,10 @@ const createCampaign = async (req, res) => {
 
     const cleanTitle = String(title || "").trim();
     const cleanMessage = String(message || "").trim();
-    const cleanAudience = String(audienceType).toUpperCase();
+    // const cleanAudience = String(audienceType).toUpperCase();
+    const cleanAudience = String(audienceType || "")
+      .trim()
+      .toUpperCase();
     const cleanRecurrence = String(recurrence).toUpperCase();
     const cleanTimezone = String(timezone).trim();
 
@@ -75,12 +78,154 @@ const createCampaign = async (req, res) => {
     }
 
     const roles = Array.isArray(audienceRoles)
-      ? [...new Set(audienceRoles.map((role) => String(role).trim().toUpperCase()).filter(Boolean))]
+      ? [
+          ...new Set(
+            audienceRoles
+              .map((role) => String(role).trim().toUpperCase())
+              .filter(Boolean),
+          ),
+        ]
       : [];
 
     const userIds = Array.isArray(audienceUserIds)
-      ? [...new Set(audienceUserIds.map((id) => String(id).trim()).filter(Boolean))]
+      ? [
+          ...new Set(
+            audienceUserIds.map((id) => String(id).trim()).filter(Boolean),
+          ),
+        ]
       : [];
+
+    // Resolve MGU IDs and mobile numbers to canonical MGU user IDs.
+    if (cleanAudience === "USERS" && userIds.length > 0) {
+      //   const resolved = await pool.query(
+      //     `
+      // SELECT DISTINCT
+      //   requested.identifier,
+      //   ui.user_id
+      // FROM UNNEST($1::text[]) AS requested(identifier)
+      // INNER JOIN public.user_info ui
+      //   ON (
+      //     UPPER(TRIM(ui.user_id)) = UPPER(TRIM(requested.identifier))
+
+      //     OR (
+      //       LENGTH(REGEXP_REPLACE(requested.identifier, '[^0-9]', '', 'g'))
+      //         IN (10, 12)
+      //       AND RIGHT(
+      //         REGEXP_REPLACE(COALESCE(ui.mobile, ''), '[^0-9]', '', 'g'),
+      //         10
+      //       ) = RIGHT(
+      //         REGEXP_REPLACE(requested.identifier, '[^0-9]', '', 'g'),
+      //         10
+      //       )
+      //     )
+
+      //     OR EXISTS (
+      //       SELECT 1
+      //       FROM public.user_login ul
+      //       WHERE ul.user_id = ui.user_id
+      //         AND LENGTH(
+      //           REGEXP_REPLACE(requested.identifier, '[^0-9]', '', 'g')
+      //         ) IN (10, 12)
+      //         AND RIGHT(
+      //           REGEXP_REPLACE(COALESCE(ul.mobile_no, ''), '[^0-9]', '', 'g'),
+      //           10
+      //         ) = RIGHT(
+      //           REGEXP_REPLACE(requested.identifier, '[^0-9]', '', 'g'),
+      //           10
+      //         )
+      //     )
+      //   )
+      // WHERE ui.is_active = 1
+      //   AND ui.user_id IS NOT NULL
+      //   AND BTRIM(ui.user_id) <> ''
+      // `,
+      //     [userIds],
+      //   );
+
+      const resolved = await pool.query(
+        `
+  SELECT DISTINCT
+    requested.identifier,
+    users.user_id
+  FROM UNNEST($1::text[]) AS requested(identifier)
+  INNER JOIN (
+    SELECT
+      ui.user_id,
+      ui.mobile AS mobile_number
+    FROM public.user_info ui
+    WHERE ui.user_id IS NOT NULL
+
+    UNION ALL
+
+    SELECT
+      ul.user_id,
+      ul.mobile_no AS mobile_number
+    FROM public.user_login ul
+    WHERE ul.user_id IS NOT NULL
+      AND ul.is_active = 1
+      AND ul.deleted_at IS NULL
+  ) users
+    ON (
+      UPPER(TRIM(users.user_id)) = UPPER(TRIM(requested.identifier))
+
+      OR (
+        LENGTH(REGEXP_REPLACE(requested.identifier, '[^0-9]', '', 'g'))
+          IN (10, 12)
+        AND RIGHT(
+          REGEXP_REPLACE(COALESCE(users.mobile_number, ''), '[^0-9]', '', 'g'),
+          10
+        ) = RIGHT(
+          REGEXP_REPLACE(requested.identifier, '[^0-9]', '', 'g'),
+          10
+        )
+      )
+    )
+  WHERE users.user_id IS NOT NULL
+    AND BTRIM(users.user_id) <> ''
+  `,
+        [userIds],
+      );
+
+      const matchesByInput = new Map();
+
+      for (const row of resolved.rows) {
+        const key = row.identifier.trim().toUpperCase();
+
+        if (!matchesByInput.has(key)) {
+          matchesByInput.set(key, new Set());
+        }
+
+        matchesByInput.get(key).add(row.user_id.trim());
+      }
+
+      const unmatched = [];
+      const ambiguous = [];
+      const resolvedUserIds = new Set();
+
+      for (const identifier of userIds) {
+        const matches = matchesByInput.get(identifier.toUpperCase());
+
+        if (!matches || matches.size === 0) {
+          unmatched.push(identifier);
+        } else if (matches.size > 1) {
+          ambiguous.push(identifier);
+        } else {
+          resolvedUserIds.add([...matches][0]);
+        }
+      }
+
+      if (unmatched.length || ambiguous.length) {
+        return res.status(400).json({
+          success: false,
+          message: "Some selected recipients could not be resolved.",
+          unmatched,
+          ambiguous,
+        });
+      }
+
+      // Store only canonical MGU IDs in notification_campaigns.
+      userIds.splice(0, userIds.length, ...resolvedUserIds);
+    }
 
     if (cleanAudience === "ROLES" && roles.length === 0) {
       return res.status(400).json({
@@ -152,10 +297,7 @@ const createCampaign = async (req, res) => {
       });
     }
 
-    if (
-      repeatUntil &&
-      cleanRecurrence !== "DAILY"
-    ) {
+    if (repeatUntil && cleanRecurrence !== "DAILY") {
       return res.status(400).json({
         success: false,
         message: "repeatUntil is only valid for daily campaigns",
@@ -192,7 +334,9 @@ const createCampaign = async (req, res) => {
       [
         cleanTitle,
         cleanMessage,
-        String(type || "GENERAL").trim().toUpperCase(),
+        String(type || "GENERAL")
+          .trim()
+          .toUpperCase(),
         cleanAudience,
         roles,
         userIds,
@@ -322,12 +466,12 @@ const sendCampaignNow = async (req, res) => {
   } catch (error) {
     console.error("Send notification campaign error:", error);
 
-    return res.status(
-      error.message === "Notification campaign not found" ? 404 : 400,
-    ).json({
-      success: false,
-      message: error.message,
-    });
+    return res
+      .status(error.message === "Notification campaign not found" ? 404 : 400)
+      .json({
+        success: false,
+        message: error.message,
+      });
   }
 };
 
