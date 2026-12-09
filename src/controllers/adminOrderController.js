@@ -267,22 +267,6 @@ const verifyAdminOrder = async (req, res) => {
     }
 
     // Vendors can only use SELF delivery.
-    // if (actorRole === 3 && delivery_method !== "SELF") {
-    //   return res.status(403).json({
-    //     success: false,
-    //     message: "Vendors can only accept orders using SELF delivery.",
-    //   });
-    // }
-
-    // // Super Admin and Admin can only use MANAGANUGA delivery.
-    // if ([1, 2].includes(actorRole) && delivery_method !== "MANAGANUGA") {
-    //   return res.status(403).json({
-    //     success: false,
-    //     message:
-    //       "Super Admin and Admin can only accept orders using MANAGANUGA delivery.",
-    //   });
-    // }
-    // Vendors can only use SELF delivery.
     // EXISTING VENDOR LOGIC - UNCHANGED
     if (actorRole === 3 && delivery_method !== "SELF") {
       return res.status(403).json({
