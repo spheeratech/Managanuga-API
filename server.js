@@ -1,15 +1,28 @@
+
 const app = require("./src/app");
 const pool = require("./db");
 const firebaseApp = require("./src/config/firebaseAdmin");
 
+const {
+  startNotificationCampaignScheduler,
+  stopNotificationCampaignScheduler,
+} = require("./src/services/notificationCampaignScheduler");
+
 const PORT = process.env.PORT || 5001;
 const SHUTDOWN_TIMEOUT_MS = 30000;
 
+let shutdownStarted = false;
+
 const server = app.listen(PORT, () => {
   console.log(`Server running on port ${PORT}`);
-});
 
-let shutdownStarted = false;
+  try {
+    startNotificationCampaignScheduler();
+    console.log("Notification campaign scheduler started.");
+  } catch (error) {
+    console.error("Failed to start notification campaign scheduler:", error);
+  }
+});
 
 const shutdown = (signal) => {
   if (shutdownStarted) {
@@ -18,6 +31,13 @@ const shutdown = (signal) => {
 
   shutdownStarted = true;
   console.log(`${signal} received; shutting down gracefully.`);
+
+  // Stop future scheduled campaign executions.
+  try {
+    stopNotificationCampaignScheduler();
+  } catch (error) {
+    console.error("Error stopping notification campaign scheduler:", error);
+  }
 
   const forceShutdownTimer = setTimeout(() => {
     console.error(
@@ -73,6 +93,7 @@ process.on("SIGTERM", () => shutdown("SIGTERM"));
 
 server.on("error", (error) => {
   console.error("HTTP server error:", error);
+
   if (shutdownStarted) {
     process.exitCode = 1;
     return;
