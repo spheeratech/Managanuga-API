@@ -30,6 +30,9 @@ const logShiprocketAcceptance = async ({
   });
 };
 const { sendSMS } = require("../services/smsService");
+const {
+  notifyOrderConfirmed,
+} = require("../services/mobileAdminNotificationService");
 const Notification = require("../models/Notification");
 
 /* --------------------------------
@@ -46,12 +49,26 @@ const getAdminOrders = async (req, res) => {
       });
     }
 
-    const orders = await AdminOrder.getAdminOrders(loggedInUserId);
+    const orders = await AdminOrder.getAdminOrders();
 
     return res.status(200).json({
       success: true,
-      count: orders.length,
-      data: orders,
+      data: orders.map((order) => ({
+        order_id: order.order_id,
+        created_at: order.created_at ?? null,
+        mobile_no: order.mobile_no ?? null,
+        city: order.city ?? null,
+        status: order.status ?? null,
+        products: Array.isArray(order.products)
+          ? order.products.map((product) => ({
+              product_name: product.product_name,
+              quantity: Number(product.quantity),
+              price: Number(product.price),
+              total_price: Number(product.total_price),
+            }))
+          : [],
+        total_amount: Number(order.total_amount ?? 0),
+      })),
     });
   } catch (error) {
     void logException(error);
@@ -775,6 +792,25 @@ const verifyAdminOrder = async (req, res) => {
       }
     };
 
+    const sendMobileOrderConfirmationNotification = async () => {
+      try {
+        await notifyOrderConfirmed({
+          internalOrderId: order.id,
+          publicOrderId: existingOrder.order_id || order.order_id,
+          customerName: existingOrder.customer_name || "Customer",
+          mobileNumber: existingOrder.customer_phone || existingOrder.phone,
+          confirmedAmount:
+            order.payable_amount ??
+            existingOrder.payable_amount ??
+            order.actual_amount ??
+            existingOrder.actual_amount ??
+            order.total_amount,
+        });
+      } catch (notificationError) {
+        await logException(notificationError);
+      }
+    };
+
     // --------------------------------
     // COMMON ORDER CONFIRMATION SMS
     // --------------------------------
@@ -838,6 +874,9 @@ const verifyAdminOrder = async (req, res) => {
     // SELF delivery acceptance
     if (!requiresShiprocket) {
       await sendAcceptanceNotification();
+      if (delivery_method === "SELF") {
+        await sendMobileOrderConfirmationNotification();
+      }
       await sendOrderConfirmationSMS();
     }
     // --------------------------------
@@ -1179,6 +1218,8 @@ const verifyAdminOrder = async (req, res) => {
 
       // Send admin notification only after successful acceptance.
       await sendAcceptanceNotification();
+
+      await sendMobileOrderConfirmationNotification();
 
       // Send customer SMS after successful Shiprocket acceptance.
       await sendOrderConfirmationSMS();

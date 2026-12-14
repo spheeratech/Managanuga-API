@@ -6,10 +6,60 @@ const { recordOrderStatusTransition } = require("./orderStatusTracking");
 /* --------------------------------
    GET ALL ADMIN ORDERS
 -------------------------------- */
-const getAdminOrders = async (loggedInUserId) => {
+const getAdminOrders = async () => {
   const result = await pool.query(
-    `SELECT * FROM public.fun_web_get_admin_orders($1::VARCHAR)`,
-    [loggedInUserId],
+    `
+    SELECT
+      o.order_id,
+      o.created_at AS created_at,
+      COALESCE(
+        NULLIF(TRIM(customer.mobile_no), ''),
+        NULLIF(TRIM(customer_profile.mobile), '')
+      ) AS mobile_no,
+      delivery_address.city,
+      latest_status.new_status AS status,
+      COALESCE(order_products.products, '[]'::json) AS products,
+      COALESCE(o.payable_amount, o.actual_amount, 0) AS total_amount
+    FROM public.orders o
+    LEFT JOIN LATERAL (
+      SELECT ul.mobile_no
+      FROM public.user_login ul
+      WHERE ul.user_id = o.user_id
+      ORDER BY ul.id DESC
+      LIMIT 1
+    ) customer ON TRUE
+    LEFT JOIN LATERAL (
+      SELECT ui.mobile
+      FROM public.user_info ui
+      WHERE ui.user_id = o.user_id
+      ORDER BY ui.id DESC
+      LIMIT 1
+    ) customer_profile ON TRUE
+    LEFT JOIN public.user_address delivery_address
+      ON delivery_address.id = o.address_id
+     AND delivery_address.user_id = o.user_id
+    LEFT JOIN LATERAL (
+      SELECT ot.new_status
+      FROM public.order_tracking ot
+      WHERE ot.order_id = o.order_id
+      ORDER BY ot.created_at DESC, ot.id DESC
+      LIMIT 1
+    ) latest_status ON TRUE
+    LEFT JOIN LATERAL (
+      SELECT json_agg(
+        json_build_object(
+          'product_name', order_item.product_name,
+          'quantity', order_item.quantity,
+          'price', order_item.unit_price,
+          'total_price', order_item.total_price
+        )
+        ORDER BY order_item.id
+      ) AS products
+      FROM public.fun_util_get_order_items(o.id::text) order_item
+    ) order_products ON TRUE
+    WHERE o.is_active = 1
+    ORDER BY o.created_at DESC NULLS LAST, o.id DESC
+    `,
   );
 
   return result.rows;

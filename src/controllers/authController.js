@@ -12,6 +12,9 @@ const UserLogin = require("../models/UserLogin");
 const generateToken = require("../utils/generateToken");
 const { sendSMS } = require("../services/smsService");
 const Notification = require("../models/Notification");
+const {
+  notifyCustomerRegistered,
+} = require("../services/mobileAdminNotificationService");
 
 const getReferralCode = async (userId) => {
   const result = await pool.query(
@@ -298,6 +301,25 @@ exports.verifyOtp = async (req, res) => {
         "SUPER_ADMIN REGISTRATION NOTIFICATION FAILED:",
         notificationError.message,
       );
+    }
+
+    try {
+      if (["CUSTOMER", "USER"].includes(
+        String(createdLoginUser.role_name || "USER").trim().toUpperCase(),
+      )) {
+        const registeredName = String(createdLoginUser.username || "").trim();
+        await notifyCustomerRegistered({
+          userId: createdLoginUser.user_id,
+          customerName:
+            registeredName &&
+            registeredName !== String(createdLoginUser.mobile_no || mobile)
+              ? registeredName
+              : null,
+          mobileNumber: createdLoginUser.mobile_no || mobile,
+        });
+      }
+    } catch (notificationError) {
+      await logException(notificationError);
     }
 
     /* --------------------------------

@@ -19,7 +19,7 @@ const {
 // Get all admin orders
 router.get(
   "/",
-  requireAuthenticatedRole(["SUPER_ADMIN", "ADMIN", "VENDOR"], "userId"),
+  requireAuthenticatedRole(["SUPER_ADMIN", "ADMIN"], "userId"),
   getAdminOrders,
 );
 

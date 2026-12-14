@@ -2,6 +2,9 @@ const { logException } = require("../utils/exceptionLogger.js");
 const pool = require("../../db");
 const AdminUser = require("../models/AdminUser");
 const Notification = require("../models/Notification");
+const {
+  notifyCustomerRegistered,
+} = require("../services/mobileAdminNotificationService");
 const { sendPushNotification } = require("../services/fcmService");
 const generateUserId = require("../utils/generatedUserId");
 const clean = (val) =>
@@ -372,6 +375,20 @@ const createUser = async (req, res) => {
       );
     }
 
+    if (targetRole === "CUSTOMER") {
+      try {
+        await notifyCustomerRegistered({
+          userId: user.login.user_id,
+          customerName: [user.info.first_name, user.info.last_name]
+            .filter(Boolean)
+            .join(" "),
+          mobileNumber: user.login.mobile_no,
+        });
+      } catch (notificationError) {
+        await logException(notificationError);
+      }
+    }
+
     let smsSent = false;
 
     const smsRoles = ["ADMIN", "VENDOR", "RESELLER"];
@@ -588,6 +605,40 @@ const getUsersByUserId = async (req, res) => {
     });
   }
 };
+
+// --------------------------------------------------
+// GET ALL CUSTOMERS FOR ADMIN DASHBOARD
+// --------------------------------------------------
+const getAdminCustomers = async (req, res) => {
+  try {
+    const adminUserId = String(
+      req.authenticatedUser?.id || "",
+    ).trim();
+
+    if (!adminUserId) {
+      return res.status(401).json({
+        success: false,
+        message: "Authenticated admin user not found",
+      });
+    }
+
+    const customers = await AdminUser.getAdminCustomers();
+
+    return res.status(200).json({
+      success: true,
+      data: customers,
+    });
+  } catch (error) {
+    void logException(error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Failed to fetch customers",
+    });
+  }
+};
+
+
 
 // --------------------------------------------------
 // ACTIVATE / DEACTIVATE USER
@@ -947,6 +998,7 @@ const deleteUser = async (req, res) => {
 module.exports = {
   createUser,
   getUsersByUserId,
+  getAdminCustomers,
   updateUserStatus,
   loginUser,
   updateUser,
