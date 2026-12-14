@@ -4,8 +4,12 @@ const {
   getLatestOrderTrackingStatus,
 } = require("../models/orderStatusTracking");
 const Notification = require("../models/Notification");
+const pool = require("../../db");
 const { sendOrderConfirmation } = require("../services/whatsappService");
 const AdminOrder = require("../models/AdminOrder");
+const {
+  notifyOrderPlaced,
+} = require("../services/mobileAdminNotificationService");
 // const xpressbeesService = require("../services/xpressbeesService");
 const shiprocketService = require("../services/shiprocketService");
 
@@ -46,22 +50,49 @@ const createOrder = async (req, res) => {
       });
     }
 
-    // --------------------------------
-    // NOTIFY SUPER_ADMIN ABOUT NEW ORDER
-    // --------------------------------
+    try {
+      const orderDetails = await Order.getOrderById(order.id);
+      const orderItems = await Order.getOrderItems(order.id);
+      const customerResult = await pool.query(
+        `
+        SELECT first_name, last_name
+        FROM public.user_info
+        WHERE user_id = $1
+        ORDER BY id DESC
+        LIMIT 1
+        `,
+        [orderDetails.user_id],
+      );
+      const customer = customerResult.rows[0] || {};
+      const customerName =
+        [customer.first_name, customer.last_name]
+          .filter(Boolean)
+          .join(" ") || "Customer";
+      const products = orderItems
+        .map((item) => `${item.product_name} x ${item.quantity}`)
+        .join(", ");
+
+      await notifyOrderPlaced({
+        internalOrderId: order.id,
+        publicOrderId: order.order_id,
+        customerName,
+        mobileNumber: orderDetails.phone,
+        products,
+        totalAmount: orderDetails.payable_amount ?? orderDetails.actual_amount,
+      });
+    } catch (notificationError) {
+      await logException(notificationError);
+    }
 
     try {
-      const notificationResult = await Notification.notifySuperAdmins({
+      await Notification.notifySuperAdmins({
         title: "New Order Received",
         message: `A new order ${order.order_id} has been placed.`,
         type: "ORDER_PLACED",
         referenceId: order.id,
       });
-
-      console.log("SUPER_ADMIN ORDER NOTIFICATION RESULT:", notificationResult);
     } catch (notificationError) {
       void logException(notificationError);
-
       console.error("Order notification failed:", notificationError.message);
     }
 

@@ -10,26 +10,43 @@ const installationController = require(
   "../controllers/installationController",
 );
 
-// Customer APIs
+// All authenticated app account roles
+const APP_ROLES = [
+  "CUSTOMER",
+  "USER",
+  "VENDOR",
+  "RESELLER",
+  "ADMIN",
+  "SUPER_ADMIN",
+];
+
+// =====================================================
+// APP INSTALLATION APIs
+// Each account can manage its own installation
+// =====================================================
+
 router.post(
   "/register",
-  requireAuthenticatedRole(["CUSTOMER", "USER"], "user_id", false),
+  requireAuthenticatedRole(APP_ROLES, "user_id", false),
   installationController.registerInstallation,
 );
 
 router.put(
   "/:installationId",
-  requireAuthenticatedRole(["CUSTOMER", "USER"], "user_id", false),
+  requireAuthenticatedRole(APP_ROLES, "user_id", false),
   installationController.updateMyInstallation,
 );
 
 router.get(
   "/mine",
-  requireAuthenticatedRole(["CUSTOMER", "USER"], "user_id", false),
+  requireAuthenticatedRole(APP_ROLES, "user_id", false),
   installationController.getMyInstallations,
 );
 
-// Admin APIs
+// =====================================================
+// ADMIN INSTALLATION APIs
+// =====================================================
+
 router.get(
   "/",
   requireAuthenticatedRole(["ADMIN", "SUPER_ADMIN"], "user_id", false),
@@ -53,5 +70,9 @@ router.patch(
   requireAuthenticatedRole(["ADMIN", "SUPER_ADMIN"], "user_id", false),
   installationController.updateInstallationStatus,
 );
+
+// =====================================================
+// EXPORT ROUTER
+// =====================================================
 
 module.exports = router;

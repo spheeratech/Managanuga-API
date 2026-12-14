@@ -5,6 +5,10 @@ const generateUserId = require("../utils/generatedUserId");
 const Subscription = require("../models/Subscription");
 const Membership = require("../models/Membership");
 const Notification = require("../models/Notification");
+const {
+  notifyCustomerRegistered,
+  notifySubscriptionActivated,
+} = require("../services/mobileAdminNotificationService");
 
 const {
   savePendingReferral,
@@ -516,6 +520,18 @@ const verifySubscriptionPayment = async (req, res) => {
 
     console.log("Customer registered successfully:", userId);
 
+    if (existingUser.rows.length === 0) {
+      try {
+        await notifyCustomerRegistered({
+          userId,
+          customerName: `${first_name} ${last_name}`.trim(),
+          mobileNumber: phone,
+        });
+      } catch (notificationError) {
+        await logException(notificationError);
+      }
+    }
+
     // =====================================================
     // RESPONSE
     // =====================================================
@@ -627,6 +643,27 @@ const assignSubscriptionToCustomer = async (req, res) => {
     }
 
     const customer = await Subscription.assignSubscription(userId, planName);
+
+    try {
+      await notifySubscriptionActivated({
+        userId: customer?.user_id || userId,
+        customerName:
+          customer?.full_name ||
+          [customer?.first_name, customer?.last_name]
+            .filter(Boolean)
+            .join(" ") ||
+          "Customer",
+        planName:
+          customer?.plan_name || customer?.subscription || planName,
+        activationEventId: `ASSIGNMENT:${userId}:${planName}`,
+        referenceId: null,
+        details: customer?.expiry_date
+          ? `Valid until: ${customer.expiry_date}`
+          : undefined,
+      });
+    } catch (notificationError) {
+      await logException(notificationError);
+    }
 
     res.status(200).json({
       success: true,

@@ -197,6 +197,52 @@ const AdminUser = {
     }));
   },
 
+  async getAdminCustomers() {
+    const result = await pool.query(
+      `
+      SELECT
+        ul.user_id,
+        ul.created_at AS created_at,
+        COALESCE(
+          NULLIF(
+            TRIM(
+              CONCAT_WS(
+                ' ',
+                NULLIF(TRIM(ui.first_name), ''),
+                NULLIF(TRIM(ui.last_name), '')
+              )
+            ),
+            ''
+          ),
+          ul.username
+        ) AS name,
+        COALESCE(
+          NULLIF(TRIM(ul.mobile_no), ''),
+          NULLIF(TRIM(ui.mobile), '')
+        ) AS mobile_no,
+        CASE WHEN ul.is_active = 1 THEN 'ACTIVE' ELSE 'INACTIVE' END AS status,
+        UPPER(TRIM(ur.role_name)) AS role_name
+      FROM public.user_login ul
+      JOIN public.lkp_user_roles ur
+        ON ur.id = ul.role
+       AND ur.is_active = 1
+      LEFT JOIN LATERAL (
+        SELECT first_name, last_name, mobile
+        FROM public.user_info
+        WHERE user_id = ul.user_id
+        ORDER BY id DESC
+        LIMIT 1
+      ) ui ON TRUE
+      WHERE ul.is_active = 1
+        AND UPPER(TRIM(ur.role_name)) = ANY($1::text[])
+      ORDER BY ul.created_at DESC NULLS LAST, ul.id DESC
+      `,
+      [["CUSTOMER", "USER"]],
+    );
+
+    return result.rows;
+  },
+
   // --------------------------------------------------
   // UPDATE STATUS USING DATABASE FUNCTION
   // --------------------------------------------------

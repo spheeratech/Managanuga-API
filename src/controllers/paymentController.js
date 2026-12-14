@@ -17,6 +17,10 @@ const {
 } = require("../services/pendingCustomerReferralStore");
 
 const { sendPushNotification } = require("../services/fcmService");
+const {
+  notifySubscriptionActivated,
+  notifyOrderPlaced,
+} = require("../services/mobileAdminNotificationService");
 
 const {
   calculateCheckoutTotals,
@@ -2090,6 +2094,26 @@ const verifyPayment = async (req, res) => {
 
       await updateLocalPayment("PAID", verificationLockClient);
       await verificationLockClient.query("COMMIT");
+
+      try {
+        await notifySubscriptionActivated({
+          userId,
+          customerName: customer?.full_name || userId,
+          planName: plan.plan_name || plan.name || "Membership",
+          subscriptionId: membership.id,
+          activationEventId: membership.id,
+          referenceId: membership.id,
+          details: [
+            `Amount: Rs. ${Number(plan.plan_price || 0).toFixed(2)}`,
+            expiryDate ? `Valid until: ${expiryDate}` : null,
+          ]
+            .filter(Boolean)
+            .join(", "),
+        });
+      } catch (notificationError) {
+        await logException(notificationError);
+      }
+
       await createPaymentSuccessNotification();
       /* =================================================
    NOTIFY SUPER_ADMIN ABOUT MEMBERSHIP ACTIVATION
@@ -2612,6 +2636,41 @@ const verifyPayment = async (req, res) => {
         createdOrder = updatedOrderResult.rows[0];
         payment = updatedPaymentResult.rows[0];
         await createPaymentSuccessNotification();
+
+        try {
+          const orderDetails = await Order.getOrderById(createdOrderDbId);
+          const orderItems = await Order.getOrderItems(createdOrderDbId);
+          const customerResult = await pool.query(
+            `
+            SELECT first_name, last_name
+            FROM public.user_info
+            WHERE user_id = $1
+            ORDER BY id DESC
+            LIMIT 1
+            `,
+            [userId],
+          );
+          const customer = customerResult.rows[0] || {};
+          const customerName =
+            [customer.first_name, customer.last_name]
+              .filter(Boolean)
+              .join(" ") || "Customer";
+          const products = orderItems
+            .map((item) => `${item.product_name} x ${item.quantity}`)
+            .join(", ");
+
+          await notifyOrderPlaced({
+            internalOrderId: createdOrderDbId,
+            publicOrderId: createdOrderId,
+            customerName,
+            mobileNumber: orderDetails.phone,
+            products,
+            totalAmount:
+              orderDetails.payable_amount ?? orderDetails.actual_amount,
+          });
+        } catch (notificationError) {
+          await logException(notificationError);
+        }
 
         console.log(`Order ${createdOrderId} marked as PAID`);
 
