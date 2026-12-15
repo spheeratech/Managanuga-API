@@ -1,3 +1,4 @@
+
 const express = require("express");
 const requireAuthenticatedRole = require("../middleware/requireAuthenticatedRole");
 const router = express.Router();
@@ -5,6 +6,7 @@ const router = express.Router();
 const {
   createAdminOrder,
   getAdminOrders,
+  getAdminOrderStatistics,
   getAdminOrderById,
   getShiprocketTracking,
   updateAdminOrder,
@@ -21,6 +23,14 @@ router.get(
   "/",
   requireAuthenticatedRole(["SUPER_ADMIN", "ADMIN"], "userId"),
   getAdminOrders,
+);
+
+// Get admin order statistics
+// IMPORTANT: Keep this BEFORE /:id
+router.get(
+  "/statistics",
+  requireAuthenticatedRole(["SUPER_ADMIN", "ADMIN"], "userId"),
+  getAdminOrderStatistics,
 );
 
 // Get live Shiprocket tracking

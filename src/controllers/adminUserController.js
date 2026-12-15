@@ -638,6 +638,37 @@ const getAdminCustomers = async (req, res) => {
   }
 };
 
+// --------------------------------------------------
+// GET ADMIN DASHBOARD USER STATISTICS
+// --------------------------------------------------
+const getAdminUserStatistics = async (req, res) => {
+  try {
+    const adminUserId = String(
+      req.authenticatedUser?.id || "",
+    ).trim();
+
+    if (!adminUserId) {
+      return res.status(401).json({
+        success: false,
+        message: "Authenticated admin user not found",
+      });
+    }
+
+    const statistics = await AdminUser.getAdminUserStatistics();
+
+    return res.status(200).json({
+      success: true,
+      data: statistics,
+    });
+  } catch (error) {
+    void logException(error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Failed to fetch admin dashboard statistics",
+    });
+  }
+};
 
 
 // --------------------------------------------------
@@ -999,6 +1030,7 @@ module.exports = {
   createUser,
   getUsersByUserId,
   getAdminCustomers,
+  getAdminUserStatistics,
   updateUserStatus,
   loginUser,
   updateUser,

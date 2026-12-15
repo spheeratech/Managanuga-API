@@ -80,15 +80,57 @@ const getAdminOrders = async (req, res) => {
     });
   }
 };
+
+
+/* --------------------------------
+   GET ADMIN ORDER STATISTICS
+-------------------------------- */
+const getAdminOrderStatistics = async (req, res) => {
+  try {
+    const loggedInUserId = String(
+      req.authenticatedUser?.id || "",
+    ).trim();
+
+    if (!loggedInUserId) {
+      return res.status(401).json({
+        success: false,
+        message: "Authentication required",
+      });
+    }
+
+    const statistics = await AdminOrder.getAdminOrderStatistics();
+
+    return res.status(200).json({
+      success: true,
+      data: statistics,
+    });
+  } catch (error) {
+    void logException(error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Failed to fetch admin order statistics",
+    });
+  }
+};
+
 /* --------------------------------
    GET ADMIN ORDER BY ID
 -------------------------------- */
 
 const getAdminOrderById = async (req, res) => {
   try {
-    const { id } = req.params;
+   const { id } = req.params;
+const numericOrderId = Number(id);
 
-    const order = await AdminOrder.getAdminOrderById(id);
+if (!Number.isInteger(numericOrderId) || numericOrderId <= 0) {
+  return res.status(400).json({
+    success: false,
+    message: "Invalid order ID",
+  });
+}
+
+const order = await AdminOrder.getAdminOrderById(numericOrderId);
 
     if (!order) {
       return res.status(404).json({
@@ -1655,8 +1697,10 @@ const saveOrderPackages = async (req, res) => {
   }
 };
 
+
 module.exports = {
   getAdminOrders,
+  getAdminOrderStatistics,
   getAdminOrderById,
   updateAdminOrder,
   getShiprocketTracking,

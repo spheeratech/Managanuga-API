@@ -7,6 +7,7 @@ const {
   createUser,
   getUsersByUserId,
   getAdminCustomers,
+  getAdminUserStatistics,
   updateUserStatus,
   loginUser,
   updateUser,
@@ -21,6 +22,13 @@ router.get(
   "/customers",
   requireAuthenticatedRole(["SUPER_ADMIN", "ADMIN"], "userId"),
   getAdminCustomers,
+);
+
+// Admin dashboard - statistics
+router.get(
+  "/statistics",
+  requireAuthenticatedRole(["SUPER_ADMIN", "ADMIN"], "userId"),
+  getAdminUserStatistics,
 );
 
 // Existing user-management routes
