@@ -65,6 +65,56 @@ const getAdminOrders = async () => {
   return result.rows;
 };
 
+
+/* --------------------------------
+   GET ADMIN ORDER STATISTICS
+-------------------------------- */
+const getAdminOrderStatistics = async () => {
+  const result = await pool.query(`
+    SELECT
+      COUNT(*) AS total_orders,
+
+      COUNT(*) FILTER (
+        WHERE UPPER(TRIM(latest_status.new_status)) = 'PLACED'
+      ) AS placed_orders,
+
+      COUNT(*) FILTER (
+        WHERE UPPER(TRIM(latest_status.new_status)) = 'PROCESSING'
+      ) AS accepted_orders,
+
+      COUNT(*) FILTER (
+        WHERE UPPER(TRIM(latest_status.new_status)) = 'DELIVERED'
+      ) AS delivered_orders,
+
+      COUNT(*) FILTER (
+        WHERE UPPER(TRIM(latest_status.new_status)) = 'CANCELLED'
+      ) AS cancelled_orders
+
+    FROM public.orders o
+
+    LEFT JOIN LATERAL (
+      SELECT ot.new_status
+      FROM public.order_tracking ot
+      WHERE ot.order_id = o.order_id
+      ORDER BY ot.created_at DESC, ot.id DESC
+      LIMIT 1
+    ) latest_status ON TRUE
+
+    WHERE o.is_active = 1
+  `);
+
+  const row = result.rows[0];
+
+  return {
+    totalOrders: Number(row.total_orders),
+    placedOrders: Number(row.placed_orders),
+    acceptedOrders: Number(row.accepted_orders),
+    deliveredOrders: Number(row.delivered_orders),
+    cancelledOrders: Number(row.cancelled_orders),
+  };
+};
+
+
 /* --------------------------------
    GET ADMIN ORDER BY ID
 -------------------------------- */
@@ -766,6 +816,7 @@ const saveOrderPackages = async (orderId, packages) => {
 
 module.exports = {
   getAdminOrders,
+  getAdminOrderStatistics,
   getAdminOrderById,
   updateAdminOrder,
   verifyAdminOrder,
