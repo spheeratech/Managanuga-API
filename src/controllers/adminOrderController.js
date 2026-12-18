@@ -38,6 +38,52 @@ const Notification = require("../models/Notification");
 /* --------------------------------
    GET ALL ADMIN ORDERS
 -------------------------------- */
+// const getAdminOrders = async (req, res) => {
+//   try {
+//     const loggedInUserId = String(req.authenticatedUser?.id || "").trim();
+
+//     if (!loggedInUserId) {
+//       return res.status(401).json({
+//         success: false,
+//         message: "Authentication required",
+//       });
+//     }
+
+//     const orders = await AdminOrder.getAdminOrders();
+
+//     return res.status(200).json({
+//       success: true,
+//       data: orders.map((order) => ({
+//         order_id: order.order_id,
+//         created_at: order.created_at ?? null,
+//         mobile_no: order.mobile_no ?? null,
+//         city: order.city ?? null,
+//         status: order.status ?? null,
+//         products: Array.isArray(order.products)
+//           ? order.products.map((product) => ({
+//               product_name: product.product_name,
+//               quantity: Number(product.quantity),
+//               price: Number(product.price),
+//               total_price: Number(product.total_price),
+//             }))
+//           : [],
+//         total_amount: Number(order.total_amount ?? 0),
+//       })),
+//     });
+//   } catch (error) {
+//     void logException(error);
+//     console.error("GET ADMIN ORDERS ERROR:", error);
+
+//     return res.status(500).json({
+//       success: false,
+//       message: error.message,
+//     });
+//   }
+// };
+
+/* --------------------------------
+   GET ALL ADMIN ORDERS
+-------------------------------- */
 const getAdminOrders = async (req, res) => {
   try {
     const loggedInUserId = String(req.authenticatedUser?.id || "").trim();
@@ -49,26 +95,35 @@ const getAdminOrders = async (req, res) => {
       });
     }
 
-    const orders = await AdminOrder.getAdminOrders();
+    const orders = await AdminOrder.getAdminOrders(loggedInUserId);
+
+    const data = orders.map((order) => ({
+      // Preserve all existing web dashboard fields
+      ...order,
+
+      // Mobile app compatibility
+      mobile_no: order.customer_phone ?? null,
+      city: order.customer_city ?? null,
+
+      products: Array.isArray(order.items)
+        ? order.items.map((item) => ({
+            product_name: item.product_name,
+            quantity: Number(item.quantity),
+            price: Number(item.unit_price ?? item.price),
+            total_price: Number(item.subtotal),
+          }))
+        : [],
+
+      // Preserve mobile app payable total
+      total_amount: Number(order.payable_amount ?? order.actual_amount ?? 0),
+    }));
+
+    res.set("Cache-Control", "no-store");
 
     return res.status(200).json({
       success: true,
-      data: orders.map((order) => ({
-        order_id: order.order_id,
-        created_at: order.created_at ?? null,
-        mobile_no: order.mobile_no ?? null,
-        city: order.city ?? null,
-        status: order.status ?? null,
-        products: Array.isArray(order.products)
-          ? order.products.map((product) => ({
-              product_name: product.product_name,
-              quantity: Number(product.quantity),
-              price: Number(product.price),
-              total_price: Number(product.total_price),
-            }))
-          : [],
-        total_amount: Number(order.total_amount ?? 0),
-      })),
+      count: data.length,
+      data,
     });
   } catch (error) {
     void logException(error);
@@ -80,16 +135,12 @@ const getAdminOrders = async (req, res) => {
     });
   }
 };
-
-
 /* --------------------------------
    GET ADMIN ORDER STATISTICS
 -------------------------------- */
 const getAdminOrderStatistics = async (req, res) => {
   try {
-    const loggedInUserId = String(
-      req.authenticatedUser?.id || "",
-    ).trim();
+    const loggedInUserId = String(req.authenticatedUser?.id || "").trim();
 
     if (!loggedInUserId) {
       return res.status(401).json({
@@ -120,17 +171,17 @@ const getAdminOrderStatistics = async (req, res) => {
 
 const getAdminOrderById = async (req, res) => {
   try {
-   const { id } = req.params;
-const numericOrderId = Number(id);
+    const { id } = req.params;
+    const numericOrderId = Number(id);
 
-if (!Number.isInteger(numericOrderId) || numericOrderId <= 0) {
-  return res.status(400).json({
-    success: false,
-    message: "Invalid order ID",
-  });
-}
+    if (!Number.isInteger(numericOrderId) || numericOrderId <= 0) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid order ID",
+      });
+    }
 
-const order = await AdminOrder.getAdminOrderById(numericOrderId);
+    const order = await AdminOrder.getAdminOrderById(numericOrderId);
 
     if (!order) {
       return res.status(404).json({
@@ -1696,7 +1747,6 @@ const saveOrderPackages = async (req, res) => {
     });
   }
 };
-
 
 module.exports = {
   getAdminOrders,
