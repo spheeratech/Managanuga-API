@@ -77,7 +77,8 @@ const updateProduct = async (id, data) => {
     "currency",
     "keywords",
     "display_order",
-    "updated_by",
+    "updated_by", 
+     "variant_id",
   ];
 
   const fields = Object.keys(data).filter((field) => {
